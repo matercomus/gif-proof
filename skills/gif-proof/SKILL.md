@@ -10,10 +10,10 @@ A **proof** is a short captioned GIF of your work: the state before you act, eac
 
 ## Steps
 
-1. **Start.** Run `orca-gif-proof start`. Done when it prints a session id. `session_active` means an earlier session still records: `finish` it when it is yours, otherwise `start --force` replaces it.
-2. **Frame each key action.** For every `orca goto`, `orca click` or `orca fill` the claim rests on: snap, act, wait until the page shows the new state (`orca wait` or a fresh `orca snapshot`), snap again. Label each frame with a short past-tense step: "Opened sign-in page", "Clicked Sign in", "Dashboard loaded". The label is drawn under the frame with its step number and the time.
-   Done when the frames, read in order, tell the whole claim: starting state, each action, final result. `orca-gif-proof status` lists them.
-3. **Finish.** Run `orca-gif-proof finish`. Done when it prints the GIF path and a Markdown embed line. Exit code 3 means ffmpeg is missing: relay the install hint it prints to the user and let them install it. The frames stay on disk, so `finish` works once ffmpeg is there.
+1. **Start.** Run `orca-gif-proof start`. It returns at once and a recorder keeps running in the background: it captures a frame every time the picture changes, so you take no screenshots yourself. Done when it prints a session id. `session_active` means an earlier session still records: `finish` it when it is yours, otherwise `start --force` replaces it.
+2. **Do the work on screen.** Drive the page with `orca goto`, `orca click` and `orca fill` as usual, and let each result appear (`orca wait` or a fresh `orca snapshot`) before the next action, so the recorder sees it. At a moment the claim rests on, name it: `orca-gif-proof snap --label "Dashboard loaded"` adds a frame with that caption, a short past-tense step.
+   Done when `orca-gif-proof status` lists frames for the starting state, each action and the final result.
+3. **Finish.** Run `orca-gif-proof finish`. It stops the recorder and builds the GIF. Done when it prints the GIF path and a Markdown embed line. Exit code 3 means ffmpeg is missing: relay the install hint it prints to the user and let them install it. The frames stay on disk, so `finish` works once ffmpeg is there.
 4. **Attach.** Put the GIF path and the embed line in your summary. The path is local to this worktree: say so, because GitHub renders the image only once the GIF is committed or uploaded. For a pull request, `finish --out docs/proofs/<name>.gif` also copies the GIF to that tracked path and points the embed at it.
 
 ## Example
@@ -23,9 +23,7 @@ A fix to the sign-in redirect, proved in the worktree's Orca browser tab:
 ```sh
 orca-gif-proof start
 orca goto --url http://localhost:3000/sign-in
-orca-gif-proof snap --label "Opened sign-in page"
 orca fill --element @e2 --value "demo@example.com"
-orca-gif-proof snap --label "Filled the email"
 orca click --element @e3
 orca wait --text "Dashboard"
 orca-gif-proof snap --label "Signed in: dashboard loaded"
@@ -35,7 +33,8 @@ orca-gif-proof finish
 ## What a frame captures
 
 - By default, the worktree's active Orca browser tab. With no tab open, the Orca window.
-- `snap --source window`: the Orca window, for a terminal run or Orca's own UI.
-- `snap --file <image>`: an image you made another way.
+- `start --source window`: record the Orca window, for a terminal run or Orca's own UI.
+- `start --manual`: no recorder; frames only when you run `snap`.
+- `snap --file <image>`: add an image you made another way.
 
 `orca-gif-proof --help` lists every command and option; each takes `--json`.

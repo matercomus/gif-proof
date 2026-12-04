@@ -43,3 +43,5 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
   `Image` cannot show worktree files, a spike showed `blob:` GIFs render.
 - [Panel UX intent](tickets/09-panel-ux.md): newest proof first and playing, workspace
   always named, delete behind an inline confirm.
+- [Automatic capture](tickets/10-automatic-capture.md): `start` launches a recorder that
+  keeps a frame whenever the picture changes; `snap` becomes optional.

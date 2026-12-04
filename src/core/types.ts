@@ -27,6 +27,19 @@ export type Frame = {
   source: Exclude<CaptureSource, 'auto'>
   /** Whether the caption bar was drawn on the PNG. */
   captioned: boolean
+  /** True when the recorder took the frame on its own; false for an explicit snap. */
+  auto: boolean
+}
+
+/** The background process that captures a frame whenever the picture changes. */
+export type Recorder = {
+  pid: number
+  intervalMs: number
+  source: CaptureSource
+  startedAt: number
+  /** It stops on its own at either limit. */
+  maxFrames: number
+  maxSeconds: number
 }
 
 export type Session = {
@@ -36,6 +49,8 @@ export type Session = {
   worktree: string
   branch: string | null
   frames: Frame[]
+  /** Non-null only while the recorder process is alive: the session captures on its own. */
+  recorder: Recorder | null
 }
 
 export type Proof = {
@@ -86,6 +101,17 @@ export type ProofErrorCode =
 export type StartOptions = {
   /** Discard a session that is still recording instead of failing with `session_active`. */
   force?: boolean
+  /**
+   * Start the recorder: a detached process that captures a frame whenever the picture
+   * changes, until `finish`, `cancel` or a limit. Default false in the store; the CLI and
+   * the worker pass true unless asked for a manual session.
+   */
+  auto?: boolean
+  /** Recorder settings. Defaults: 1000 ms (minimum 250), `auto`, 120 frames, 600 s. */
+  intervalMs?: number
+  source?: CaptureSource
+  maxFrames?: number
+  maxSeconds?: number
 }
 
 export type SnapOptions = {
@@ -100,6 +126,9 @@ export type SnapOptions = {
 }
 
 export type SnapResult = { session: Session; frame: Frame; warnings: string[] }
+
+/** One recorder tick. `frame` is null when the picture did not change, so nothing was kept. */
+export type AutoSnapResult = { session: Session; frame: Frame | null; warnings: string[] }
 
 export type FinishOptions = {
   /** Frames per second, 0.1 to 30. Default 2. */
@@ -124,6 +153,14 @@ export type ProofStoreOptions = {
   gitBin?: string
   /** Plugin key `window` captures shoot through. Default `local.agent-gif-proof`. */
   pluginKey?: string
+  /**
+   * Starts the detached recorder process for a session and answers its pid. Default: spawns
+   * `bin/orca-gif-proof record --session <id>` detached. Tests inject a fake.
+   */
+  spawnRecorder?: (session: Session, settings: Omit<Recorder, 'pid' | 'startedAt'>) => number
+  /** Whether a pid is alive, and how to stop it. Defaults use `process.kill`. */
+  isAlive?: (pid: number) => boolean
+  stopProcess?: (pid: number) => Promise<void>
 }
 
 export interface ProofStore {
@@ -133,8 +170,15 @@ export interface ProofStore {
   preflight(): Promise<Preflight>
   start(opts?: StartOptions): Promise<Session>
   snap(opts?: SnapOptions): Promise<SnapResult>
+  /**
+   * What the recorder calls on each tick: captures, and keeps the frame only when it differs
+   * visibly from the last kept frame. Labels a browser frame with the page title when the
+   * page changed. `no_session` when nothing records.
+   */
+  autoSnap(opts?: { source?: CaptureSource }): Promise<AutoSnapResult>
+  /** Stops the recorder first, when one runs, so no frame arrives while the GIF is built. */
   finish(opts?: FinishOptions): Promise<Proof>
-  /** Drops the recording session and its frames. No error when none records. */
+  /** Stops the recorder, drops the session and its frames. No error when none records. */
   cancel(): Promise<void>
   /** The session that is recording, or null. */
   active(): Promise<Session | null>
