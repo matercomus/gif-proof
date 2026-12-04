@@ -1,9 +1,10 @@
 // The GIF Proofs panel: draws PanelState from the worker and turns presses into requests.
 // Formatting and state -> view live in view.ts (pure, tested); this file is the DOM.
 import type { PanelState, ProofCard } from '../protocol.ts'
-import { cardOf, errorSentence, joinChunks, parseError, plural, viewOf, type CardView, type Header } from './view.ts'
+import { autoplays, cardOf, errorSentence, joinChunks, parseError, plural, recordsWindow, viewOf, type CardView, type Header } from './view.ts'
 
-type Result = { ok: boolean; detail: string }
+/** `code`: text to show selectable under a card (the copy fallback). */
+type Result = { ok: boolean; detail: string; code?: string }
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const els = {
@@ -16,6 +17,12 @@ const els = {
   ffmpegHint: $('ffmpeg-hint'),
   banner: $('rec-banner'),
   recTitle: $('rec-title'),
+  recNewest: $('rec-newest'),
+  idleNote: $('idle-note'),
+  videoOpt: $('video-opt'),
+  video: $<HTMLInputElement>('video'),
+  videoNote: $('video-note'),
+  videoOff: $('video-off'),
   recAdd: $('rec-add'),
   stopExport: $('stop-export'),
   recLast: $('rec-last'),
@@ -47,19 +54,26 @@ const target = () => (state?.workspace ? { workspaceId: state.workspace.id } : {
 
 let refreshing: Promise<void> | null = null
 let refreshAgain = false
+let freshAgain = false
 
-/** Fetches state; overlapping calls coalesce into one more fetch after the current one. */
-function refresh(): Promise<void> {
+/**
+ * Fetches state; overlapping calls coalesce into one more fetch after the current one.
+ * `fresh` re-runs the worker's ffmpeg check instead of its cached answer (Check again).
+ */
+function refresh(fresh = false): Promise<void> {
+  if (fresh) freshAgain = true
   if (refreshing) {
     refreshAgain = true
-    return refreshing
+    return refreshing.then(() => (freshAgain ? refresh() : undefined))
   }
   refreshing = (async () => {
     do {
       refreshAgain = false
+      const wantFresh = freshAgain
+      freshAgain = false
       try {
         // No workspaceId: the worker picks the pinned or focused workspace, so focus moves follow.
-        setState(await orca.plugin.request('proofs.state', {}))
+        setState(await orca.plugin.request('proofs.state', wantFresh ? { fresh: true } : {}))
         loadError = null
       } catch (err) {
         loadError = errorSentence(parseError(err), 'Loading proofs')
@@ -112,7 +126,8 @@ function setRecStatus(text: string, isError = false, fades = false): void {
   statusTimer = null
   els.recStatus.textContent = text
   els.recStatus.classList.toggle('err', isError)
-  if (fades && text) statusTimer = setTimeout(() => setRecStatus(''), 6000)
+  // While the Orca window is recorded the panel holds still, so the line stays until the next action.
+  if (fades && text && !recordsWindow(state?.active ?? null)) statusTimer = setTimeout(() => setRecStatus(''), 6000)
 }
 
 const recReport = (r: Result) => setRecStatus(humanDetail(r), !r.ok, r.ok)
@@ -139,23 +154,45 @@ async function addFrame(): Promise<Result> {
 }
 
 const actions: Record<string, (el: HTMLElement) => Promise<Result>> = {
-  record: () => {
-    setRecStatus('Starting the recorder…')
-    return run('record', 'Starting the recording', async () => {
-      const out = await orca.plugin.request('proofs.start', { ...target(), auto: true })
+  record: async () => {
+    // The checkbox only counts while it is offered (screen recording works here).
+    const video = !els.videoOpt.hidden && els.video.checked
+    setRecStatus(video ? 'Starting the recorder and the video…' : 'Starting the recorder…')
+    const r = await run('record', 'Starting the recording', async () => {
+      const out = await orca.plugin.request('proofs.start', { ...target(), auto: true, ...(video ? { video: true } : {}) })
       setState(out)
-      return { ok: true, detail: out.active?.recorder ? 'Recording: a frame is kept whenever the screen changes.' : 'Recording started.' }
+      const a = out.active
+      const detail = a?.video
+        ? 'Recording video of the Orca window.'
+        : a?.recorder
+          ? 'Recording: a frame is kept whenever the screen changes.'
+          : 'Recording started.'
+      return { ok: true, detail }
     }, recReport)
+    if (r.ok) focusControl('stop-export')
+    return r
   },
   'add-frame': () => addFrame(),
-  'stop-export': () => {
+  'stop-export': async (el) => {
+    // aria-disabled (not disabled) until the first frame, so focus can rest here after Record.
+    if (el.getAttribute('aria-disabled') === 'true') {
+      const r = { ok: false, detail: `no_frames: ${errorSentence({ code: 'no_frames', message: '' }, 'Exporting')}` }
+      recReport(r)
+      return r
+    }
     setRecStatus(state?.active?.recorder ? 'Stopping and exporting the GIF…' : 'Exporting the GIF…')
-    return run('stop-export', 'Exporting the GIF', async () => {
+    let warned = false
+    const r = await run('stop-export', 'Exporting the GIF', async () => {
       const out = await orca.plugin.request('proofs.finish', target())
       setState(out)
       const proof = out.proofs.find((p) => p.id === out.proofId)
-      return { ok: true, detail: `Saved ${out.proofId}.gif${proof ? ` (${plural(proof.frameCount, 'frame')})` : ''}.` }
-    }, recReport)
+      const warnings = Array.isArray(out.warnings) ? out.warnings : []
+      warned = warnings.length > 0
+      const saved = `Saved ${out.proofId}.gif${proof?.video ? ' and its video' : ''}${proof ? ` (${plural(proof.frameCount, 'frame')})` : ''}.`
+      return { ok: true, detail: [saved, ...warnings].join(' ') }
+    }, (res) => setRecStatus(humanDetail(res), !res.ok, res.ok && !warned)) // a warning stays until the next action
+    if (r.ok) focusControl('record')
+    return r
   },
   discard: async () => {
     confirmingDiscard = true
@@ -169,16 +206,19 @@ const actions: Record<string, (el: HTMLElement) => Promise<Result>> = {
     focusControl('discard')
     return { ok: true, detail: 'Kept the recording.' }
   },
-  'discard-confirm': () =>
-    run('discard-confirm', 'Discarding the recording', async () => {
+  'discard-confirm': async () => {
+    const r = await run('discard-confirm', 'Discarding the recording', async () => {
       const frames = state?.active?.frames.length ?? 0
       setState(await orca.plugin.request('proofs.cancel', target()))
       confirmingDiscard = false
       return { ok: true, detail: `Discarded the recording (${plural(frames, 'frame')}).` }
-    }, recReport),
+    }, recReport)
+    if (r.ok) focusControl('record')
+    return r
+  },
   recheck: () =>
     run('recheck', 'Checking for ffmpeg', async () => {
-      await refresh()
+      await refresh(true)
       const ok = state?.preflight?.ffmpeg.ok
       return { ok: true, detail: ok ? 'ffmpeg found.' : 'ffmpeg is still missing.' }
     }, recReport),
@@ -195,24 +235,20 @@ const actions: Record<string, (el: HTMLElement) => Promise<Result>> = {
       const text = cardOf(proof, Date.now(), locale).markdown
       let via = 'clipboard'
       try {
+        if (state?.debug.noClipboard) throw new Error('debug: no clipboard')
         await navigator.clipboard.writeText(text)
       } catch {
         const out = await orca.plugin.request('proofs.copy', { text })
-        if (!out.copied)
-          return { ok: false, detail: 'No clipboard is reachable (no wl-copy, xclip, xsel, pbcopy or clip.exe). Select the text in Open instead.' }
+        if (!out.copied) return { ok: false, detail: 'No clipboard tool found (wl-copy, xclip or xsel). Select and copy this:', code: text }
         via = out.tool ?? 'system clipboard'
       }
       flash(el, 'Copied')
       return { ok: true, detail: `Copied via ${via}: ${text}` }
     }, (r) => cardReport(id, r, false))
   },
-  open: (el) => {
-    const id = el.dataset.proofId!
-    return run(`open:${id}`, 'Opening the GIF', async () => {
-      await orca.plugin.request('proofs.open', { ...target(), id })
-      return { ok: true, detail: `Opened ${id}.gif in an editor tab.` }
-    }, (r) => cardReport(id, r, false))
-  },
+  open: (el) => openProof(el.dataset.proofId!, 'open'),
+  // The picture itself: opens the GIF full size in an editor tab.
+  view: (el) => openProof(el.dataset.proofId!, 'view'),
   delete: async (el) => {
     const id = el.dataset.proofId!
     confirmingDelete.add(id)
@@ -227,9 +263,11 @@ const actions: Record<string, (el: HTMLElement) => Promise<Result>> = {
     focusControl('delete', id)
     return { ok: true, detail: `Kept ${id}.` }
   },
-  'delete-confirm': (el) => {
+  'delete-confirm': async (el) => {
     const id = el.dataset.proofId!
-    return run(`delete-confirm:${id}`, 'Deleting the proof', async () => {
+    const before = state?.proofs.map((p) => p.id) ?? []
+    const at = before.indexOf(id)
+    const r = await run(`delete-confirm:${id}`, 'Deleting the proof', async () => {
       setState(await orca.plugin.request('proofs.delete', { ...target(), id }))
       confirmingDelete.delete(id)
       announce(`Deleted ${id}.gif.`)
@@ -237,19 +275,39 @@ const actions: Record<string, (el: HTMLElement) => Promise<Result>> = {
     }, (r) => {
       if (!r.ok) cardReport(id, r, true)
     })
+    if (r.ok) {
+      // Focus the card that took its place (the next one, else the one before), else Record.
+      const left = state?.proofs.map((p) => p.id) ?? []
+      const next = before.slice(at + 1).find((x) => left.includes(x)) ?? before.slice(0, Math.max(at, 0)).reverse().find((x) => left.includes(x))
+      if (next) focusControl('copy', next)
+      else focusControl('record')
+    }
+    return r
   },
-  play: async (el) => {
-    const id = el.dataset.proofId!
-    playing.add(id)
-    render()
-    return { ok: true, detail: `Playing ${id}.` }
-  },
-  pause: async (el) => {
-    const id = el.dataset.proofId!
-    playing.delete(id)
-    render()
-    return { ok: true, detail: `Paused ${id}.` }
+  play: async (el) => setPlaying(el, true),
+  pause: async (el) => setPlaying(el, false)
+}
+
+async function openProof(id: string, key: string): Promise<Result> {
+  return run(`${key}:${id}`, 'Opening the GIF', async () => {
+    await orca.plugin.request('proofs.open', { ...target(), id })
+    return { ok: true, detail: `Opened ${id}.gif in an editor tab.` }
+  }, (r) => cardReport(id, r, false))
+}
+
+/** Play or pause one GIF; the new control takes focus when the old one had it. */
+async function setPlaying(el: HTMLElement, on: boolean): Promise<Result> {
+  const id = el.dataset.proofId!
+  if (on) {
+    userPlay.add(id)
+    userPause.delete(id)
+  } else {
+    userPause.add(id)
+    userPlay.delete(id)
   }
+  if (el.contains(document.activeElement) || el === document.activeElement) refocusPlay = id
+  render()
+  return { ok: true, detail: `${on ? 'Playing' : 'Paused'} ${id}.` }
 }
 
 function proofById(id: string): ProofCard {
@@ -280,12 +338,13 @@ function flash(el: HTMLElement, text: string): void {
   }, 1500)
 }
 
-const cardStatus = new Map<string, { text: string; err: boolean }>()
+const cardStatus = new Map<string, { text: string; err: boolean; code?: string }>()
 function cardReport(id: string, r: Result, err: boolean): void {
   if (r.ok && !err) {
     cardStatus.delete(id)
-    announce(r.detail.split(':')[0] + '.')
-  } else cardStatus.set(id, { text: humanDetail(r), err: true })
+    // "Copied via wl-copy: ![…](…)" is announced as "Copied via wl-copy."
+    announce(`${r.detail.split(':')[0].replace(/[.!?]+$/, '')}.`)
+  } else cardStatus.set(id, { text: humanDetail(r), err: true, ...(r.code ? { code: r.code } : {}) })
 }
 
 /** The last action a click started, so `debug.press` can wait for it. */
@@ -298,6 +357,8 @@ document.addEventListener('click', (ev) => {
   if (!fn) return
   lastAction = fn(el).catch((err) => ({ ok: false, detail: String((err as Error)?.message ?? err) }))
 })
+
+els.video.addEventListener('change', () => render())
 
 els.label.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Enter') return
@@ -332,17 +393,20 @@ orca.plugin.on('debug.press', async ({ nonce, control, proofId, label }) => {
       await orca.plugin.request('debug.result', { nonce, ok: true, detail: `Scrolled to the top (screen: ${screenName()}).` })
       return
     }
-    const sel = `button[data-control="${CSS.escape(control)}"]${proofId ? `[data-proof-id="${CSS.escape(proofId)}"]` : ''}`
+    const which = `[data-control="${CSS.escape(control)}"]${proofId ? `[data-proof-id="${CSS.escape(proofId)}"]` : ''}`
+    // Buttons, and the video checkbox (a press toggles it).
+    const sel = `button${which}, input[type="checkbox"]${which}`
     const el = [...document.querySelectorAll<HTMLButtonElement>(sel)].find(isShown)
     if (!el) {
       result = { ok: false, detail: `No "${control}" control is showing${proofId ? ` for ${proofId}` : ''} (screen: ${screenName()}).` }
-    } else if (el.disabled) {
+    } else if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
       result = { ok: false, detail: `"${control}" is disabled right now (screen: ${screenName()}).` }
     } else {
       lastAction = null
       el.click()
       const started = lastAction as Promise<Result> | null
-      result = started ? await started : { ok: true, detail: 'Clicked; it started no request.' }
+      const box = el instanceof HTMLInputElement ? `${control} is now ${el.checked ? 'checked' : 'unchecked'}.` : null
+      result = started ? await started : { ok: true, detail: box ?? 'Clicked; it started no request.' }
     }
   } catch (err) {
     result = { ok: false, detail: String((err as Error)?.message ?? err) }
@@ -352,26 +416,47 @@ orca.plugin.on('debug.press', async ({ nonce, control, proofId, label }) => {
 
 // ----- GIF bytes --------------------------------------------------------------------------------
 
-/** Blob URLs by `cacheKey`, so a redraw or a scroll never refetches a GIF. */
+/** Blob URLs by `cacheKey` (GIFs) and `cacheKey|video` (MP4s), so a redraw or a scroll never refetches. */
 const gifCache = new Map<string, Promise<string>>()
-const playing = new Set<string>()
+/** Proofs whose MP4 would not load or play: their cards show the GIF instead, without a word. */
+const videoFailed = new Set<string>()
+/** Plays and pauses people chose; without one, only the newest proof plays (and none under reduced motion). */
+const userPlay = new Set<string>()
+const userPause = new Set<string>()
+/** A play/pause control had focus; its replacement takes it. */
+let refocusPlay: string | null = null
 
-function loadGif(card: CardView): Promise<string> {
-  let url = gifCache.get(card.cacheKey)
+function isPlaying(id: string): boolean {
+  // While the Orca window is recorded, a moving GIF here would become frames: everything holds still.
+  if (recordsWindow(state?.active ?? null)) return false
+  if (userPause.has(id)) return false
+  if (userPlay.has(id)) return true
+  return !reducedMotion.matches && autoplays(state?.proofs ?? [], id)
+}
+
+/** The proof's GIF, or its MP4 with `kind: 'video'`, fetched in pieces into a blob URL. */
+function loadGif(card: CardView, kind: 'gif' | 'video' = 'gif'): Promise<string> {
+  const key = kind === 'video' ? `${card.cacheKey}|video` : card.cacheKey
+  let url = gifCache.get(key)
   if (!url) {
     const workspaceId = state?.workspace?.id
     url = (async () => {
       const chunks: string[] = []
       let offset: number | null = 0
       while (offset !== null) {
-        const piece: { b64: string; next: number | null } = await orca.plugin.request('proofs.read', { ...(workspaceId ? { workspaceId } : {}), id: card.id, offset })
+        const piece: { b64: string; next: number | null } = await orca.plugin.request('proofs.read', {
+          ...(workspaceId ? { workspaceId } : {}),
+          id: card.id,
+          offset,
+          ...(kind === 'video' ? { kind } : {})
+        })
         chunks.push(piece.b64)
         offset = piece.next
       }
-      return URL.createObjectURL(new Blob([joinChunks(chunks) as BlobPart], { type: 'image/gif' }))
+      return URL.createObjectURL(new Blob([joinChunks(chunks) as BlobPart], { type: kind === 'video' ? 'video/mp4' : 'image/gif' }))
     })()
-    url.catch(() => gifCache.delete(card.cacheKey))
-    gifCache.set(card.cacheKey, url)
+    url.catch(() => gifCache.delete(key))
+    gifCache.set(key, url)
   }
   return url
 }
@@ -379,7 +464,7 @@ function loadGif(card: CardView): Promise<string> {
 function dropStaleGifs(): void {
   const live = new Set((state?.proofs ?? []).map((p) => cardOf(p, 0).cacheKey))
   for (const [key, url] of gifCache) {
-    if (live.has(key)) continue
+    if (live.has(key.replace(/\|video$/, ''))) continue
     gifCache.delete(key)
     url.then((u) => URL.revokeObjectURL(u)).catch(() => {})
   }
@@ -398,17 +483,19 @@ const observer = new IntersectionObserver(
   { rootMargin: '200px 0px' }
 )
 
-/** Draws a card's image box: placeholder, the GIF, its first frame (reduced motion), or an error. */
+/** Draws a card's image box: placeholder, the video or GIF, its first frame (paused), or an error. */
 function fillMedia(media: HTMLElement): void {
   const id = media.dataset.proofId!
   const proof = state?.proofs.find((p) => p.id === id)
   if (!proof || !media.dataset.want) return
   const card = cardOf(proof, Date.now(), locale)
-  const still = reducedMotion.matches && !playing.has(id)
-  const mode = `${card.cacheKey}|${still ? 'still' : 'play'}`
+  const still = !isPlaying(id)
+  const asVideo = card.video && !videoFailed.has(card.cacheKey)
+  const mode = `${card.cacheKey}|${asVideo ? 'video' : 'gif'}|${still ? 'still' : 'play'}`
   if (media.dataset.mode === mode) return
   media.dataset.mode = mode
-  if (!media.querySelector('img, canvas')) media.replaceChildren(msg('Loading GIF…'))
+  if (asVideo) return fillVideo(media, card, still, mode)
+  if (!media.querySelector('img, canvas, video')) media.replaceChildren(msg('Loading GIF…'))
   loadGif(card).then(
     (url) => {
       if (media.dataset.mode !== mode) return
@@ -417,18 +504,18 @@ function fillMedia(media: HTMLElement): void {
       img.decoding = 'async'
       img.onload = () => {
         if (media.dataset.mode !== mode) return
-        if (!still) {
-          media.replaceChildren(img, playButton(id, 'pause', reducedMotion.matches))
-          return
+        let picture: HTMLElement = img
+        if (still) {
+          // Paused: the first frame, drawn once.
+          const canvas = document.createElement('canvas')
+          canvas.width = img.naturalWidth
+          canvas.height = img.naturalHeight
+          canvas.getContext('2d')?.drawImage(img, 0, 0)
+          canvas.setAttribute('role', 'img')
+          canvas.setAttribute('aria-label', `${card.alt} (paused)`)
+          picture = canvas
         }
-        // Reduced motion: show the first frame, and a Play control.
-        const canvas = document.createElement('canvas')
-        canvas.width = img.naturalWidth
-        canvas.height = img.naturalHeight
-        canvas.getContext('2d')?.drawImage(img, 0, 0)
-        canvas.setAttribute('role', 'img')
-        canvas.setAttribute('aria-label', `${card.alt} (paused)`)
-        media.replaceChildren(canvas, playButton(id, 'play', true))
+        showPicture(media, card, picture, still)
       }
       img.onerror = () => mediaError(media, 'This file is not a readable GIF.')
       img.src = url
@@ -437,10 +524,63 @@ function fillMedia(media: HTMLElement): void {
   )
 }
 
-function playButton(id: string, control: 'play' | 'pause', show: boolean): Node {
-  if (!show) return document.createTextNode('')
+/** The picture inside the button that opens the GIF full size, with Play or Pause on top. */
+function showPicture(media: HTMLElement, card: CardView, picture: HTMLElement, still: boolean, what = 'GIF'): void {
+  const open = button('', 'media-open', 'view', card.id)
+  open.setAttribute('aria-label', `Open ${card.title} full size`)
+  open.title = 'Open full size'
+  open.append(picture)
+  const ctl = playButton(card.id, still ? 'play' : 'pause', what)
+  media.replaceChildren(open, ctl)
+  if (refocusPlay === card.id) {
+    refocusPlay = null
+    ctl.focus()
+  }
+}
+
+/**
+ * The proof's MP4, muted and looping; paused on its first frame unless it plays. Anything that
+ * goes wrong (fetch, decode, play) falls back to the GIF, silently.
+ */
+function fillVideo(media: HTMLElement, card: CardView, still: boolean, mode: string): void {
+  const fallBack = () => {
+    if (media.dataset.mode !== mode) return
+    videoFailed.add(card.cacheKey)
+    media.dataset.mode = ''
+    fillMedia(media)
+  }
+  if (!media.querySelector('img, canvas, video')) media.replaceChildren(msg('Loading video…'))
+  loadGif(card, 'video').then((url) => {
+    if (media.dataset.mode !== mode) return
+    const v = document.createElement('video')
+    v.muted = true
+    v.loop = true
+    v.playsInline = true
+    v.setAttribute('playsinline', '')
+    v.preload = 'auto'
+    v.disablePictureInPicture = true
+    v.setAttribute('aria-label', still ? `${card.alt} (paused)` : card.alt)
+    v.onerror = fallBack
+    v.addEventListener(
+      'loadeddata',
+      () => {
+        if (media.dataset.mode !== mode) return
+        showPicture(media, card, v, still, 'video')
+        if (!still)
+          v.play().catch((err: unknown) => {
+            // AbortError: a newer redraw paused it on purpose.
+            if ((err as { name?: string })?.name !== 'AbortError') fallBack()
+          })
+      },
+      { once: true }
+    )
+    v.src = url
+  }, fallBack)
+}
+
+function playButton(id: string, control: 'play' | 'pause', what = 'GIF'): HTMLButtonElement {
   const b = button(control === 'play' ? '▶ Play' : '❚❚ Pause', 'play', control, id)
-  b.setAttribute('aria-label', control === 'play' ? 'Play GIF' : 'Pause GIF')
+  b.setAttribute('aria-label', control === 'play' ? `Play ${what}` : `Pause ${what}`)
   return b
 }
 
@@ -487,8 +627,13 @@ function setBusy(b: HTMLButtonElement, key: string, anyBusy: boolean): void {
   else b.removeAttribute('aria-busy')
 }
 
+/** The clock the panel draws with; frozen while the Orca window is recorded, so "3 min ago" holds still. */
+let frozenNow: number | null = null
+/** The banner's mode last drawn, to announce a recorder that stopped by itself. */
+let lastMode: string | null = null
+let ticks = false
+
 function render(): void {
-  const now = Date.now()
   els.body.removeAttribute('aria-busy')
 
   if (!state) {
@@ -497,6 +642,9 @@ function render(): void {
     if (loadError) drawError(loadError)
     return
   }
+  if (recordsWindow(state.active)) frozenNow ??= Date.now()
+  else frozenNow = null
+  const now = frozenNow ?? Date.now()
   const view = viewOf(state, now, locale)
 
   // Header
@@ -522,17 +670,32 @@ function render(): void {
   els.active.hidden = !recording || confirmingDiscard
   els.discardConfirm.hidden = !recording || !confirmingDiscard
   els.recAdd.hidden = !recording
+  if (r.kind === 'idle') els.idleNote.textContent = r.note
+  const videoOption = r.kind === 'idle' && r.videoOption
+  els.videoOpt.hidden = !videoOption
+  // Checked, the video note replaces the idle note's first sentence (which says "browser tab").
+  const videoOn = videoOption && els.video.checked
+  els.videoNote.hidden = !videoOn
+  els.idleNote.hidden = videoOn
+  if (r.kind === 'idle') els.videoNote.textContent = `Records the Orca window. Keep this tab visible.${/ Stops itself.*$/.exec(r.note)?.[0] ?? ''}`
+  const videoOff = r.kind === 'recording' ? r.videoOff : null
+  els.videoOff.hidden = !videoOff
+  els.videoOff.textContent = videoOff ?? ''
   if (recording) {
-    const live = r.mode === 'live'
-    els.banner.classList.toggle('live', live)
-    els.banner.setAttribute('aria-label', `${r.title}, ${r.count}`)
+    els.banner.classList.toggle('live', r.mode === 'live')
+    els.banner.classList.toggle('still', r.mode === 'window')
     els.recTitle.textContent = r.title
-    const last = [r.count, r.stoppedReason, r.newest ?? (live ? 'Waiting for the screen to change' : 'Add a frame, or discard')]
-    els.recLast.textContent = last.filter(Boolean).join(' · ')
-    els.recLast.title = els.recLast.textContent
-    els.stopExport.textContent = live ? 'Stop & export' : 'Export GIF'
-    els.discardQ.textContent = `Discard ${r.count === 'No frames yet' ? 'this recording' : r.count}?`
+    els.recLast.hidden = !r.detail
+    els.recLast.textContent = r.detail ?? ''
+    els.recNewest.hidden = !r.newest
+    els.recNewest.textContent = r.newest ?? ''
+    els.recNewest.title = r.newest ?? ''
+    els.stopExport.textContent = r.mode === 'live' || r.mode === 'window' ? 'Stop & export' : 'Export GIF'
+    els.discardQ.textContent = `Discard ${r.frames ? plural(r.frames, 'frame') : 'this recording'}?`
+    if (r.mode === 'stopped' && (lastMode === 'live' || lastMode === 'window')) announce(`Recorder stopped. ${r.detail ?? ''}`)
   }
+  lastMode = recording ? r.mode : null
+  ticks = recording && r.ticks
   const caption = r.kind === 'idle' || r.kind === 'recording' ? r.captionWarning : null
   els.captionWarn.hidden = !caption
   els.captionWarn.textContent = caption ?? ''
@@ -540,16 +703,20 @@ function render(): void {
   for (const b of els.record.querySelectorAll<HTMLButtonElement>('button[data-control]')) {
     setBusy(b, b.dataset.control!, recBusy)
   }
-  // A paused or manual session with no frames has nothing to export yet.
-  if (r.kind === 'recording' && r.mode !== 'live' && r.count === 'No frames yet') (els.stopExport as HTMLButtonElement).disabled = true
+  // Nothing to export before the first frame, in every mode. aria-disabled keeps it focusable.
+  const noFrames = r.kind === 'recording' && !r.canExport
+  if (noFrames) els.stopExport.setAttribute('aria-disabled', 'true')
+  else els.stopExport.removeAttribute('aria-disabled')
+  els.stopExport.title = noFrames ? 'Available after the first frame' : ''
   els.label.disabled = recBusy
+  els.video.disabled = recBusy
 
   // Body
   const body = view.body
   if (loadError) drawError(loadError, true)
   else document.getElementById('load-error')?.remove()
   if (body.kind === 'no-workspace') drawNoWorkspace(body.title, body.text)
-  else if (body.kind === 'empty') drawEmpty(state.workspace?.name ?? '', r.kind === 'ffmpeg-missing')
+  else if (body.kind === 'empty') drawEmpty(state.workspace?.name ?? '', r.kind === 'idle')
   else drawGallery(body.count, view.header, now)
   dropStaleGifs()
 }
@@ -577,7 +744,7 @@ function drawError(text: string, keep = false): void {
 
 function drawNoWorkspace(title: string, text: string): void {
   const box = section('no-workspace')
-  box.replaceChildren(el('p', 'msg-title', title), el('p', 'msg-text', text))
+  box.replaceChildren(el('h2', 'msg-title', title), el('p', 'msg-text', text))
 }
 
 function section(kind: string): HTMLElement {
@@ -591,7 +758,8 @@ function section(kind: string): HTMLElement {
   return box
 }
 
-function drawEmpty(wsName: string, noFfmpeg: boolean): void {
+/** `canRecord`: the Record button is showing (no session, ffmpeg present). */
+function drawEmpty(wsName: string, canRecord: boolean): void {
   const box = section('empty')
   const cmds = el('ul', 'cmds')
   const rows: [string, string][] = [
@@ -605,11 +773,11 @@ function drawEmpty(wsName: string, noFfmpeg: boolean): void {
     cmds.append(li)
   }
   const parts: Node[] = [
-    el('p', 'msg-title', 'No proofs yet'),
+    el('h2', 'msg-title', 'No proofs yet'),
     el('p', 'msg-text', `An agent records a GIF proof of its work in ${wsName || 'this worktree'} with two commands:`),
     cmds
   ]
-  if (!noFfmpeg) parts.push(el('p', 'msg-text', 'Or press Record above, then Stop & export.'))
+  if (canRecord) parts.push(el('p', 'msg-text', 'Or press Record above, then Stop & export.'))
   box.replaceChildren(...parts)
 }
 
@@ -626,13 +794,13 @@ function drawGallery(count: string, header: Header | null, now: number): void {
   }
   const updated = el('span', 'updated', header?.updated ?? '')
   updated.title = header?.updatedTitle ?? ''
-  head.replaceChildren(el('span', '', `Proofs · ${count}`), updated)
+  head.replaceChildren(el('span', '', count), updated)
 
   const existing = new Map<string, HTMLElement>()
   for (const li of list.querySelectorAll<HTMLElement>(':scope > li')) existing.set(li.dataset.proofId!, li)
   const order: HTMLElement[] = []
   for (const proof of state!.proofs) {
-    const card = cardOf(proof, now, locale)
+    const card = cardOf(proof, now, locale, state!.workspace?.branch ?? null)
     let li = existing.get(card.id)
     existing.delete(card.id)
     if (!li) li = buildCard(card)
@@ -656,13 +824,18 @@ function buildCard(card: CardView): HTMLElement {
   media.dataset.proofId = card.id
   media.append(msg(''))
   const title = el('h3', 'card-title')
+  // When, then the numbers; the branch gets its own line so its end (the part that differs) shows.
   const meta1 = el('p', 'meta')
   const time = el('time')
   const sep = el('span', 'sep', '·')
   sep.setAttribute('aria-hidden', 'true')
-  const branch = el('span', 'branch')
-  meta1.append(time, sep, branch)
-  const meta2 = el('p', 'meta nums')
+  meta1.append(time, sep, el('span', 'nums'))
+  const meta2 = el('p', 'meta branch-line')
+  const videoTag = el('span', 'tag video-tag', 'video')
+  videoTag.title = 'Recorded as true video: the card plays the MP4; Copy Markdown and Open use the GIF'
+  const other = el('span', 'tag', 'other branch')
+  other.title = "Recorded on a branch other than this workspace's current one"
+  meta2.append(el('span', 'branch'), other, videoTag)
   const actions = el('div', 'row actions')
   const status = el('p', 'card-status')
   status.setAttribute('role', 'status')
@@ -686,7 +859,9 @@ function updateCard(li: HTMLElement, card: CardView): void {
   const branch = li.querySelector<HTMLElement>('.branch')!
   branch.textContent = card.branch ?? 'no branch'
   branch.title = card.branch ?? ''
-  li.querySelector('.nums')!.textContent = [card.frames, card.size, card.dims].filter(Boolean).join(' · ')
+  li.querySelector<HTMLElement>('.branch-line .tag')!.hidden = !card.otherBranch
+  li.querySelector('.nums')!.textContent = card.nums
+  li.querySelector<HTMLElement>('.video-tag')!.hidden = !card.video
 
   const actions = li.querySelector<HTMLElement>('.actions')!
   const confirming = confirmingDelete.has(card.id)
@@ -694,6 +869,8 @@ function updateCard(li: HTMLElement, card: CardView): void {
   if (actions.dataset.mode !== want) {
     actions.dataset.mode = want
     if (confirming) {
+      actions.setAttribute('role', 'group')
+      actions.setAttribute('aria-label', `Delete ${card.title}?`)
       const q = el('span', 'confirm-q', 'Delete this proof?')
       actions.replaceChildren(
         q,
@@ -702,6 +879,8 @@ function updateCard(li: HTMLElement, card: CardView): void {
         button('Keep', 'btn ghost', 'delete-cancel', card.id)
       )
     } else {
+      actions.removeAttribute('role')
+      actions.removeAttribute('aria-label')
       const copy = button('Copy Markdown', 'btn secondary', 'copy', card.id)
       copy.title = card.markdown
       actions.replaceChildren(
@@ -721,7 +900,18 @@ function updateCard(li: HTMLElement, card: CardView): void {
 
   const status = li.querySelector<HTMLElement>('.card-status')!
   const s = cardStatus.get(card.id)
-  status.textContent = s?.text ?? ''
+  const key = s ? `${s.text}|${s.code ?? ''}` : ''
+  if (status.dataset.key !== key) {
+    status.dataset.key = key
+    status.replaceChildren(s?.text ?? '')
+    if (s?.code) {
+      // The copy fallback: the Markdown, selectable; focusing it selects it all.
+      const code = el('code', 'copy-text', s.code)
+      code.tabIndex = 0
+      code.addEventListener('focus', () => getSelection()?.selectAllChildren(code))
+      status.append(code)
+    }
+  }
   status.classList.toggle('err', !!s?.err)
 }
 
@@ -740,5 +930,9 @@ reducedMotion.addEventListener('change', () => {
 setInterval(() => {
   if (state) render()
 }, 30_000)
+// The live banner's clock (browser recordings only; never while the Orca window is recorded).
+setInterval(() => {
+  if (state && ticks) render()
+}, 1000)
 
 void refresh()

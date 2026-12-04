@@ -1,5 +1,5 @@
 // Pure panel logic: formatting and state -> view model. No DOM, no Orca; unit-tested in Node.
-import type { Proof } from '../core/types.ts'
+import type { Proof, Session } from '../core/types.ts'
 import type { PanelState, ProofCard } from '../protocol.ts'
 
 export function formatBytes(bytes: number): string {
@@ -29,6 +29,27 @@ export function formatRelative(at: number, now: number, locale?: string): string
 
 export function formatAbsolute(at: number, locale?: string): string {
   return new Date(at).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })
+}
+
+/** A length of time for people: "4.5 s", "12 s", "1 min 5 s", "10 min", "1 h 30 min". */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return ''
+  if (ms < 10_000) return `${Math.round(ms / 100) / 10} s`
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s} s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return s % 60 ? `${m} min ${s % 60} s` : `${m} min`
+  const h = Math.floor(m / 60)
+  return m % 60 ? `${h} h ${m % 60} min` : `${h} h`
+}
+
+/** A running clock: "0:07", "12:30", "1:02:03". */
+export function formatClock(ms: number): string {
+  const t = Math.max(0, Math.floor(ms / 1000))
+  const h = Math.floor(t / 3600)
+  const m = Math.floor((t % 3600) / 60)
+  const sec = String(t % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {
@@ -93,6 +114,14 @@ export function errorSentence(e: PanelError, doing: string): string {
       return `The plugin's worker is not running, so ${doing.toLowerCase()} failed. Try again in a moment.`
     case 'store_unavailable':
       return `${e.message} The plugin may be mid-update; try again.`
+    // The store's own wording for these names CLI flags; the panel has buttons instead.
+    case 'no_frames':
+      return 'Nothing to export yet: no frame has been kept. Wait for the screen to change, or press Add frame.'
+    case 'session_active':
+      return 'A recording is already running in this workspace. Stop & export it, or discard it, first.'
+    case 'capture_failed':
+      return `Couldn't capture the screen: neither this workspace's browser tab nor the Orca window answered. Try again.`
+
     default: {
       const msg = e.message || `${doing} failed.`
       return /[.!?]$/.test(msg) ? msg : `${msg}.`
@@ -114,22 +143,42 @@ export type Header = {
 export type RecordView =
   | { kind: 'hidden' }
   | { kind: 'ffmpeg-missing'; hint: string; version: string | null }
-  | { kind: 'idle'; captionWarning: string | null }
   | {
-      kind: 'recording'
-      /** `live`: the recorder keeps frames by itself. `paused`: it stopped (a limit, or it died). `manual`: frames only on Add frame. */
-      mode: 'live' | 'paused' | 'manual'
-      /** "Recording", "Paused: the recorder stopped" or "Manual session". */
-      title: string
-      /** "3 frames", "No frames yet". */
-      count: string
-      /** The newest frame: its label, else when it was taken. Null with no frames. */
-      newest: string | null
-      /** Why the recorder stopped by itself, when it said. */
-      stoppedReason: string | null
-      startedAt: number
+      kind: 'idle'
+      /** What Record captures and how long it may run. */
+      note: string
       captionWarning: string | null
+      /** Offer the "Video (30 fps)" checkbox: true screen recording works here. */
+      videoOption: boolean
     }
+  | RecordingView
+
+/**
+ * A session's banner and controls.
+ * - `live`: the recorder captures a browser tab; the banner counts frames and time.
+ * - `window`: the recorder captures the Orca window, or a true video of it runs, and the window
+ *   shows this panel. Every visible change here would become a frame (or show in the video),
+ *   so the banner is static.
+ * - `stopped`: the recorder gave up by itself (a limit, failures) or was stopped from outside.
+ * - `manual`: no recorder ever ran; frames come only from Add frame.
+ */
+export type RecordingView = {
+  kind: 'recording'
+  mode: 'live' | 'window' | 'stopped' | 'manual'
+  title: string
+  /** The line under the title; null for `window`. */
+  detail: string | null
+  /** The newest frame ("Newest: Saved the form"); null for `window`, `stopped` and with no frames. */
+  newest: string | null
+  frames: number
+  /** Stop & export (or Export GIF) needs a frame first, in every mode. */
+  canExport: boolean
+  /** The banner shows a clock, so the panel redraws it every second. */
+  ticks: boolean
+  captionWarning: string | null
+  /** Video was asked for and does not record ("Video is off: …"); the session records stills. */
+  videoOff: string | null
+}
 
 export type Body =
   | { kind: 'no-workspace'; title: string; text: string }
@@ -137,6 +186,88 @@ export type Body =
   | { kind: 'gallery'; count: string }
 
 export type View = { header: Header | null; record: RecordView; body: Body }
+
+/** Whether a running recorder shows the Orca window (so the panel must hold still). */
+export function recordsWindow(session: Session | null): boolean {
+  if (session?.video) return true
+  if (!session?.recorder) return false
+  if (session.recorder.source === 'window') return true
+  return session.frames.at(-1)?.source === 'window'
+}
+
+/** Panel wording for why the recorder stopped; the recorder's own `reason` for a code it does not know. */
+export function stoppedText(stopped: NonNullable<Session['recorderStopped']>): string {
+  const n = /(\d+)/.exec(stopped.reason)?.[1]
+  switch (stopped.code) {
+    case 'max_frames':
+      return n ? `Stopped at the ${n}-frame limit.` : 'Stopped at the frame limit.'
+    case 'max_seconds':
+      return n ? `Stopped after ${formatDuration(Number(n) * 1000)}.` : 'Stopped at the time limit.'
+    case 'capture_failed':
+      return 'Capture kept failing, so the recorder stopped.'
+    case 'stopped':
+      return 'The recorder was stopped.'
+    default: {
+      const r = String(stopped.reason ?? '').trim()
+      return r ? `${r[0].toUpperCase()}${r.slice(1)}${/[.!?]$/.test(r) ? '' : '.'}` : 'The recorder stopped.'
+    }
+  }
+}
+
+/** The line for `Session.videoUnavailable`: "Video is off: <why>." */
+export function videoOffText(why: string | null | undefined): string | null {
+  let r = String(why ?? '').trim()
+  if (!r) return null
+  if (!/[.!?]$/.test(r)) r += '.'
+  if (/^video\b/i.test(r)) return `${r[0].toUpperCase()}${r.slice(1)}`
+  return `Video is off: ${/^[A-Z][a-z]/.test(r) ? r[0].toLowerCase() + r.slice(1) : r}`
+}
+
+export function recordingOf(session: Session, now: number, locale?: string, captionWarning: string | null = null): RecordingView {
+  const { frames, recorder } = session
+  const n = frames.length
+  const newestFrame = frames.at(-1)
+  const count = n ? plural(n, 'frame') : 'no frames yet'
+  const videoOff = session.video ? null : videoOffText(session.videoUnavailable)
+  const base = { kind: 'recording' as const, frames: n, canExport: n > 0, captionWarning, videoOff }
+  if (session.video) {
+    return { ...base, mode: 'window', title: 'Recording video', detail: null, newest: null, ticks: false }
+  }
+  if (recorder && recordsWindow(session)) {
+    return { ...base, mode: 'window', title: 'Recording the Orca window', detail: null, newest: null, ticks: false }
+  }
+  if (recorder) {
+    const source = newestFrame?.source ?? (recorder.source === 'auto' ? null : recorder.source)
+    const what = source === 'browser' ? 'Browser tab' : source === 'file' ? 'Image files' : 'Finding what to record'
+    const elapsed = formatClock(now - recorder.startedAt)
+    return {
+      ...base,
+      mode: 'live',
+      title: 'Recording',
+      detail: `${what} · ${count} · ${elapsed} of ${formatDuration(recorder.maxSeconds * 1000)}`,
+      newest: newestFrame
+        ? newestFrame.label
+          ? `Newest: ${newestFrame.label}`
+          : `Newest: frame ${n}, ${formatRelative(newestFrame.at, now, locale)}`
+        : null,
+      ticks: true
+    }
+  }
+  const stopped = session.recorderStopped
+  if (stopped || frames.some((f) => f.auto)) {
+    const why = stopped ? stoppedText(stopped) : 'The recorder is no longer running.'
+    const next = n ? `${plural(n, 'frame')} kept. Export what you have, or discard.` : 'No frame was kept: discard, or press Add frame.'
+    return { ...base, mode: 'stopped', title: 'Recorder stopped', detail: `${why} ${next}`, newest: null, ticks: false }
+  }
+  return {
+    ...base,
+    mode: 'manual',
+    title: 'Manual session',
+    detail: n ? plural(n, 'frame') : 'No frames yet: press Add frame at each step.',
+    newest: newestFrame?.label ? `Newest: ${newestFrame.label}` : null,
+    ticks: false
+  }
+}
 
 export function viewOf(state: PanelState, now: number, locale?: string): View {
   if (!state.workspace) {
@@ -164,31 +295,21 @@ export function viewOf(state: PanelState, now: number, locale?: string): View {
   }
   const pf = state.preflight
   const captionWarning =
-    pf && pf.ffmpeg.ok && !pf.ffmpeg.drawtext ? 'This ffmpeg has no drawtext filter, so frames are saved without captions.' : null
+    pf && pf.ffmpeg.ok && !pf.ffmpeg.drawtext ? 'This ffmpeg has no drawtext filter, so GIFs are exported without captions.' : null
   let record: RecordView
   if (pf && !pf.ffmpeg.ok) {
     record = { kind: 'ffmpeg-missing', hint: pf.ffmpeg.hint ?? 'Install ffmpeg and make sure it is on your PATH.', version: pf.ffmpeg.version }
   } else if (state.active) {
-    const { frames, recorder } = state.active
-    const stopped = state.active.recorderStopped
-    const mode = recorder ? 'live' : stopped || frames.some((f) => f.auto) ? 'paused' : 'manual'
-    const newest = frames.at(-1)
-    record = {
-      kind: 'recording',
-      mode,
-      title: mode === 'live' ? 'Recording' : mode === 'paused' ? 'Paused: the recorder stopped' : 'Manual session',
-      count: frames.length ? plural(frames.length, 'frame') : 'No frames yet',
-      newest: newest
-        ? newest.label
-          ? `Newest: ${newest.label}`
-          : `Newest: frame ${frames.length}, ${formatRelative(newest.at, now, locale)}`
-        : null,
-      stoppedReason: mode === 'paused' && stopped?.reason ? stopped.reason : null,
-      startedAt: state.active.startedAt,
-      captionWarning
-    }
+    record = recordingOf(state.active, now, locale, captionWarning)
   } else {
-    record = { kind: 'idle', captionWarning }
+    const limits = state.recorderLimits
+    const stops = limits ? ` Stops itself after ${formatDuration(limits.maxSeconds * 1000)}.` : ''
+    record = {
+      kind: 'idle',
+      note: `Records this workspace's browser tab, or the Orca window if none.${stops}`,
+      captionWarning,
+      videoOption: pf?.screencast?.ok === true
+    }
   }
   const body: Body = state.proofs.length === 0 ? { kind: 'empty' } : { kind: 'gallery', count: plural(state.proofs.length, 'proof') }
   return { header, record, body }
@@ -201,9 +322,17 @@ export type CardView = {
   when: string
   whenTitle: string
   branch: string | null
+  /** Recorded on a branch other than the workspace's current one. */
+  otherBranch: boolean
   frames: string
+  /** How long it plays ("12 s"); empty when unknown. The video's length when there is one. */
+  duration: string
+  /** The proof has an MP4: the card plays it, and falls back to the GIF when it will not play. */
+  video: boolean
   size: string
   dims: string
+  /** frames · duration · size · dims */
+  nums: string
   markdown: string
   /** Width / height for the image box before the GIF loads. */
   aspect: number
@@ -211,9 +340,22 @@ export type CardView = {
   cacheKey: string
 }
 
-export function cardOf(proof: ProofCard, now: number, locale?: string): CardView {
+/** `wsBranch`: the workspace's current branch; leave it out when unknown (no tag then). */
+export function cardOf(proof: ProofCard, now: number, locale?: string, wsBranch?: string | null): CardView {
   const w = proof.width > 0 ? proof.width : 16
   const h = proof.height > 0 ? proof.height : 9
+  const frames = plural(proof.frameCount, 'frame')
+  const video = !!proof.video?.path
+  const duration =
+    video && proof.video!.durationMs > 0
+      ? formatDuration(proof.video!.durationMs)
+      : proof.durationMs > 0
+      ? formatDuration(proof.durationMs)
+      : proof.fps > 0 && proof.frameCount > 0
+        ? formatDuration((proof.frameCount / proof.fps) * 1000)
+        : ''
+  const size = formatBytes(proof.bytes)
+  const dims = proof.width && proof.height ? `${proof.width}×${proof.height}` : ''
   return {
     id: proof.id,
     title: proofTitle(proof),
@@ -221,13 +363,22 @@ export function cardOf(proof: ProofCard, now: number, locale?: string): CardView
     when: formatRelative(proof.createdAt, now, locale),
     whenTitle: formatAbsolute(proof.createdAt, locale),
     branch: proof.branch,
-    frames: plural(proof.frameCount, 'frame'),
-    size: formatBytes(proof.bytes),
-    dims: proof.width && proof.height ? `${proof.width}×${proof.height}` : '',
+    otherBranch: wsBranch !== undefined && (proof.branch ?? null) !== (wsBranch ?? null),
+    frames,
+    duration,
+    video,
+    size,
+    dims,
+    nums: [frames, duration, size, dims].filter(Boolean).join(' · '),
     markdown: markdownFor(proof),
     aspect: w / h,
     cacheKey: `${proof.id}:${proof.createdAt}:${proof.bytes}`
   }
+}
+
+/** The newest proof autoplays; the rest show a still frame until Play. */
+export function autoplays(proofs: readonly { id: string }[], id: string): boolean {
+  return proofs[0]?.id === id
 }
 
 /** Base64 pieces from `proofs.read` back to bytes. */

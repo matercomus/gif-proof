@@ -28,6 +28,13 @@ export type DebugConfig = {
   ffmpegBin: string | null
   /** Workspace id used instead of the focused one; `debug:none` and `debug:remote` stand in for those states. */
   workspaceId: string | null
+  /** Makes `proofs.copy` find no clipboard tool, to see the panel's fallback without touching the real clipboard. */
+  noClipboard: boolean
+  /**
+   * Until the store records video: reports screen recording as available, and gives a proof
+   * whose `.mp4` sits beside its GIF a `video`, so the video states can be seen. Off by default.
+   */
+  videoStandIn: boolean
 }
 
 /** Everything the panel draws, for one workspace. */
@@ -45,7 +52,14 @@ export type PanelState = {
   /** When the worker last saw `.orca/gif-proofs/` change (ms), or when it started watching. */
   changedAt: number
   debug: DebugConfig
+  /**
+   * The limits the worker starts the recorder with, so the panel can say how long a recording
+   * may run before it starts one. A running session's own limits are in `active.recorder`.
+   */
+  recorderLimits: RecorderLimits
 }
+
+export type RecorderLimits = { maxFrames: number; maxSeconds: number }
 
 /**
  * Codes the panel can get. A worker handler can only pass host error codes through Orca, so
@@ -70,17 +84,26 @@ type Target = { workspaceId?: string }
 
 declare module 'orca' {
   interface PluginRequests {
-    'proofs.state': { input: Target | null; output: PanelState }
-    /** One piece of a GIF, base64. Ask again from `next` until it is null; `bytes` is the file size. */
+    /** `fresh` re-runs the ffmpeg check instead of using the cached one (the panel's Check again). */
+    'proofs.state': { input: (Target & { fresh?: boolean }) | null; output: PanelState }
+    /**
+     * One piece of a proof's GIF, or with `kind: 'video'` of its MP4 (`not_found` when it has
+     * none), base64. Ask again from `next` until it is null; `bytes` is the file size.
+     */
     'proofs.read': {
-      input: Target & { id: string; offset: number }
+      input: Target & { id: string; offset: number; kind?: 'gif' | 'video' }
       output: { b64: string; next: number | null; bytes: number }
     }
-    /** Starts a session; `auto` (default true) also starts the recorder, which keeps a frame whenever the picture changes. */
-    'proofs.start': { input: (Target & { auto?: boolean }) | null; output: PanelState }
+    /**
+     * Starts a session; `auto` (default true) also starts the recorder, which keeps a frame
+     * whenever the picture changes. `video` also records the Orca window as true video (needs
+     * `auto`; when it cannot, the session says why in `videoUnavailable` and records stills).
+     */
+    'proofs.start': { input: (Target & { auto?: boolean; video?: boolean }) | null; output: PanelState }
     /** Adds one explicit frame, starting a manual session (no recorder) when none records. */
     'proofs.snap': { input: (Target & { label?: string }) | null; output: PanelState & { warnings: string[] } }
-    'proofs.finish': { input: (Target & { fps?: number }) | null; output: PanelState & { proofId: string } }
+    /** `warnings`: what the user should know about the new proof (the store's `Proof.warnings`). */
+    'proofs.finish': { input: (Target & { fps?: number }) | null; output: PanelState & { proofId: string; warnings: string[] } }
     'proofs.cancel': { input: Target | null; output: PanelState }
     'proofs.delete': { input: Target & { id: string }; output: PanelState }
     /** Opens the GIF in an Orca editor tab. */
@@ -97,7 +120,7 @@ declare module 'orca' {
      * click one of its own controls (`data-control`, plus `data-proof-id` for card controls),
      * waits for the request it caused to settle, and answers what the panel reports back.
      * Controls: `record`, `stop-export`, `add-frame` (with `label`), `discard`, `discard-confirm`, `discard-cancel`,
-     * `recheck`, `retry`; cards: `copy`, `open`, `delete`, `delete-confirm`, `delete-cancel`, `play`, `pause`.
+     * `recheck`, `retry`, `video` (toggles the video checkbox); cards: `copy`, `open`, `delete`, `delete-confirm`, `delete-cancel`, `play`, `pause`, `view` (the picture: opens the GIF).
      * `label` fills the extra-frame label field first. `control: "top"` only scrolls the panel up.
      */
     'debug.press': {

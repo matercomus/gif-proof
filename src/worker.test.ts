@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions, Session, StartOptions } from './core/types.ts'
 import type { PanelState } from './protocol.ts'
-import { CHUNK_BYTES, createWorker, type StoreModule } from './worker-app.ts'
+import { CHUNK_BYTES, createWorker, RECORDER_LIMITS, type StoreModule } from './worker-app.ts'
 
 const WS = 'identity:wt2:local:aaa'
 const OTHER = 'identity:wt2:local:bbb'
@@ -55,16 +55,20 @@ function fakeStore(): Fake {
           const ok = fake.ffmpegOk(opts)
           return {
             ffmpeg: { ok, version: ok ? '7.0' : null, drawtext: ok, hint: ok ? null : 'Install it: sudo dnf install ffmpeg' },
-            orca: { ok: true }
+            orca: { ok: true },
+            screencast: { ok: true, backend: 'gnome', reason: 'GNOME can record the Orca window.' }
           }
         },
         async start(o = {}) {
-          if (fake.sessions.get(root)) throw new FakeProofError('session_active', 'A session is already recording')
+          if (fake.sessions.get(root)) throw new FakeProofError('session_active', 'A session is already recording', 'Pass --force to replace it.')
           fake.starts.push(o)
           const recorder = o.auto
             ? { pid: 4242, intervalMs: 1000, source: 'auto' as const, startedAt: 1, maxFrames: 120, maxSeconds: 600 }
             : null
-          const s: Session = { id: 's1', startedAt: 1, worktree: root, branch: 'main', frames: [], recorder }
+          const video = o.auto && o.video
+            ? ({ backend: 'gnome', pid: 4343, file: 'screen.webm', startedAt: 1, log: 'screen.log', scale: null } as NonNullable<Session['video']>)
+            : null
+          const s: Session = { id: 's1', startedAt: 1, worktree: root, branch: 'main', frames: [], recorder, pointer: [], video }
           fake.sessions.set(root, s)
           return s
         },
@@ -80,7 +84,6 @@ function fakeStore(): Fake {
             label: o.label ?? null,
             at: 2,
             source: 'file' as const,
-            captioned: true,
             auto: false
           }
           s.frames.push(frame)
@@ -89,14 +92,14 @@ function fakeStore(): Fake {
         async finish() {
           if (!fake.ffmpegOk(opts)) throw missing()
           const s = fake.sessions.get(root)
-          if (!s) throw new FakeProofError('no_session', 'No session is recording')
+          if (!s) throw new FakeProofError('no_session', 'No session is recording', 'Run orca-gif-proof start first.')
           const id = `proof-${list().length + 1}`
           const path = join(root, '.orca', 'gif-proofs', `${id}.gif`)
           writeFileSync(path, Buffer.from('GIF89a'))
           const p = proof(root, id, 100 + list().length, 6)
           fake.proofs.set(root, [p, ...list()])
           fake.sessions.set(root, null)
-          return p
+          return { ...p, warnings: ["The GIF is 11 MB, over GitHub's 10 MB image limit."] }
         },
         async autoSnap() {
           throw new FakeProofError('no_session', 'No session is recording')
@@ -139,7 +142,9 @@ function proof(root: string, id: string, createdAt: number, bytes: number, label
     height: 200,
     bytes,
     labels,
-    sessionId: 's0'
+    sessionId: 's0',
+    durationMs: 1500,
+    video: null
   }
 }
 
@@ -238,12 +243,12 @@ test('debug.config pins a workspace and overrides ffmpeg, then resets', async ()
   const { worker, fake } = await setup()
   fake.proofs.set(other, [proof(other, 'o', 5, 4)])
   const cfg = await worker.request('debug.config', { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg' })
-  assert.deepEqual(cfg, { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg' })
+  assert.deepEqual(cfg, { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg', noClipboard: false, videoStandIn: false })
   assert.ok(worker.posts.some((p) => p.event === 'proofs.changed'))
   const state = (await worker.request('proofs.state', {})) as PanelState
   assert.equal(state.workspace?.id, OTHER)
   assert.equal(state.workspace?.branch, null)
-  assert.deepEqual(state.debug, { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg' })
+  assert.deepEqual(state.debug, { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg', noClipboard: false, videoStandIn: false })
   assert.equal(state.preflight?.ffmpeg.ok, false)
   assert.match(state.preflight?.ffmpeg.hint ?? '', /dnf install ffmpeg/)
   assert.equal(fake.created.at(-1)?.ffmpegBin, '/nope/ffmpeg')
@@ -253,7 +258,9 @@ test('debug.config pins a workspace and overrides ffmpeg, then resets', async ()
   assert.match(bad.message, /unknown_workspace/)
   assert.deepEqual(await worker.request('debug.config', { workspaceId: null, ffmpegBin: null }), {
     workspaceId: null,
-    ffmpegBin: null
+    ffmpegBin: null,
+    noClipboard: false,
+    videoStandIn: false
   })
   assert.equal(((await worker.request('proofs.state', {})) as PanelState).workspace?.id, WS)
 })
@@ -278,6 +285,48 @@ test('proofs.read answers a GIF in pieces that reassemble to the same bytes', as
   assert.ok(Buffer.concat(pieces).equals(bytes))
   const missing = await rejection(worker.request('proofs.read', { id: 'gone', offset: 0 }))
   assert.match(missing.message, /^not_found: /)
+})
+
+test("proofs.read with kind: 'video' answers the proof's MP4; a proof without one is not_found", async () => {
+  const { worker, fake } = await setup()
+  const gif = Buffer.from('GIF89a-the-gif')
+  const mp4 = randomBytes(CHUNK_BYTES + 99)
+  const dir = join(root, '.orca', 'gif-proofs')
+  writeFileSync(join(dir, 'clip.gif'), gif)
+  writeFileSync(join(dir, 'clip.mp4'), mp4)
+  writeFileSync(join(dir, 'still.gif'), gif)
+  const video = { path: join(dir, 'clip.mp4'), bytes: mp4.length, fps: 30, durationMs: 4000, width: 640, height: 400 }
+  fake.proofs.set(root, [{ ...proof(root, 'clip', 2, gif.length), video }, proof(root, 'still', 1, gif.length)])
+  type Piece = { b64: string; next: number | null; bytes: number }
+  const first = (await worker.request('proofs.read', { id: 'clip', offset: 0, kind: 'video' })) as Piece
+  assert.equal(first.bytes, mp4.length)
+  assert.equal(first.next, CHUNK_BYTES)
+  const rest = (await worker.request('proofs.read', { id: 'clip', offset: CHUNK_BYTES, kind: 'video' })) as Piece
+  assert.equal(rest.next, null)
+  assert.ok(Buffer.concat([Buffer.from(first.b64, 'base64'), Buffer.from(rest.b64, 'base64')]).equals(mp4))
+  // No kind, or kind: 'gif': the GIF, as before.
+  for (const kind of [undefined, 'gif'] as const) {
+    const out = (await worker.request('proofs.read', { id: 'clip', offset: 0, ...(kind ? { kind } : {}) })) as Piece
+    assert.ok(Buffer.from(out.b64, 'base64').equals(gif))
+  }
+  const none = await rejection(worker.request('proofs.read', { id: 'still', offset: 0, kind: 'video' }))
+  assert.match(none.message, /^not_found: still has no video\.$/)
+})
+
+test('proofs.start passes video only with the recorder; finish answers the proof warnings', async () => {
+  const { worker, fake } = await setup()
+  const vid = (await worker.request('proofs.start', { video: true })) as PanelState
+  assert.equal(fake.starts.at(-1)?.video, true)
+  assert.equal(vid.active?.video?.backend, 'gnome')
+  assert.equal(vid.preflight?.screencast.ok, true)
+  await worker.request('proofs.snap', null)
+  const done = (await worker.request('proofs.finish', {})) as PanelState & { warnings: string[] }
+  assert.deepEqual(done.warnings, ["The GIF is 11 MB, over GitHub's 10 MB image limit."])
+  await worker.request('proofs.start', { auto: false, video: true })
+  assert.equal(fake.starts.at(-1)?.video, undefined, 'a manual session never records video')
+  await worker.request('proofs.cancel', {})
+  await worker.request('proofs.start', {})
+  assert.equal(fake.starts.at(-1)?.video, undefined)
 })
 
 test('panel mutations answer the new state and post proofs.changed', async () => {
@@ -306,6 +355,10 @@ test('proofs.start starts the recorder by default; auto: false gives a manual se
   const { worker, fake } = await setup()
   const live = (await worker.request('proofs.start', {})) as PanelState
   assert.equal(fake.starts.at(-1)?.auto, true)
+  // The limits the panel promises are the ones the recorder gets.
+  assert.deepEqual(live.recorderLimits, RECORDER_LIMITS)
+  assert.equal(fake.starts.at(-1)?.maxSeconds, RECORDER_LIMITS.maxSeconds)
+  assert.equal(fake.starts.at(-1)?.maxFrames, RECORDER_LIMITS.maxFrames)
   assert.equal(live.active?.recorder?.pid, 4242)
   assert.ok(worker.posts.some((p) => p.event === 'proofs.changed' && (p.payload as { reason: string }).reason === 'start'))
   const busy = await rejection(worker.request('proofs.start', {}))
@@ -314,6 +367,7 @@ test('proofs.start starts the recorder by default; auto: false gives a manual se
   const manual = (await worker.request('proofs.start', { auto: false })) as PanelState
   assert.equal(fake.starts.at(-1)?.auto, false)
   assert.equal(manual.active?.recorder, null)
+  assert.equal(fake.starts.at(-1)?.maxSeconds, undefined)
 })
 
 test('Capture Proof Frame with nothing recording starts a manual session', async () => {
@@ -332,12 +386,17 @@ test('cancel drops the session', async () => {
   assert.equal(state.active, null)
 })
 
-test("store error codes reach the caller as '<code>: <message>' with the hint", async () => {
+test("store error codes reach the caller as '<code>: <message>', without the store's CLI hints", async () => {
   const { worker } = await setup()
   const del = await rejection(worker.request('proofs.delete', { id: 'nope' }))
   assert.match(del.message, /^not_found: No proof named nope/)
   const fin = await rejection(worker.request('proofs.finish', {}))
-  assert.match(fin.message, /^no_session: /)
+  assert.equal(fin.message, 'no_session: No session is recording.')
+  await worker.request('proofs.start', {})
+  const again = await rejection(worker.request('proofs.start', {}))
+  assert.equal(again.message, 'session_active: A session is already recording.')
+  await worker.request('proofs.cancel', {})
+  // ffmpeg_missing keeps its hint: it is the install command.
   await worker.request('debug.config', { ffmpegBin: '/nope/ffmpeg' })
   const snap = await rejection(worker.request('proofs.snap', {}))
   assert.match(snap.message, /^ffmpeg_missing: ffmpeg was not found\. Install it: sudo dnf install ffmpeg$/)
@@ -384,6 +443,28 @@ test('proofs.copy reports whether a clipboard tool worked', async () => {
 test('proofs.copy says copied: false when no tool works', async () => {
   const none = await setup({ copied: null })
   assert.deepEqual(await none.worker.request('proofs.copy', { text: 't' }), { copied: false, tool: null })
+})
+
+test('debug.config noClipboard makes copy find no tool without calling one', async () => {
+  const { worker, copies } = await setup()
+  await worker.request('debug.config', { noClipboard: true })
+  assert.deepEqual(await worker.request('proofs.copy', { text: 't' }), { copied: false, tool: null })
+  assert.deepEqual(copies, [])
+  assert.equal(((await worker.request('proofs.state', {})) as PanelState).debug.noClipboard, true)
+  await worker.request('debug.config', { noClipboard: false })
+  assert.deepEqual(await worker.request('proofs.copy', { text: 't' }), { copied: true, tool: 'wl-copy' })
+})
+
+test('proofs.state fresh re-runs the ffmpeg check; otherwise it is cached', async () => {
+  const { worker, fake } = await setup()
+  let calls = 0
+  const ok = fake.ffmpegOk
+  fake.ffmpegOk = (o) => (calls++, ok(o))
+  await worker.request('proofs.state', {})
+  await worker.request('proofs.state', {})
+  assert.equal(calls, 1)
+  await worker.request('proofs.state', { fresh: true })
+  assert.equal(calls, 2)
 })
 
 test('palette commands answer one sentence each', async () => {
@@ -443,4 +524,24 @@ test('debug.press with no panel times out with no_panel', async () => {
   const out = (await worker.request('debug.press', { control: 'record', timeoutMs: 100 })) as { ok: boolean; detail: string }
   assert.equal(out.ok, false)
   assert.match(out.detail, /^no_panel: /)
+})
+
+test('missing video fields read as null; debug videoStandIn gives a proof its MP4 and offers video', async () => {
+  const { worker, fake } = await setup()
+  const dir = join(root, '.orca', 'gif-proofs')
+  writeFileSync(join(dir, 'clip.gif'), Buffer.from('GIF89a'))
+  const { video: _v, ...old } = proof(root, 'clip', 1, 6)
+  fake.proofs.set(root, [old as Proof])
+  const before = (await worker.request('proofs.state', {})) as PanelState
+  assert.equal(before.proofs[0].video, null, 'a store from before video')
+  writeFileSync(join(dir, 'clip.mp4'), Buffer.from('mp4-bytes'))
+  assert.equal(((await worker.request('proofs.state', {})) as PanelState).proofs[0].video, null, 'off: the MP4 is not looked for')
+  await worker.request('debug.config', { videoStandIn: true })
+  const on = (await worker.request('proofs.state', {})) as PanelState
+  assert.equal(on.proofs[0].video?.path, join(dir, 'clip.mp4'))
+  assert.equal(on.proofs[0].video?.bytes, 9)
+  assert.equal(on.preflight?.screencast.ok, true)
+  const piece = (await worker.request('proofs.read', { id: 'clip', offset: 0, kind: 'video' })) as { b64: string }
+  assert.equal(Buffer.from(piece.b64, 'base64').toString(), 'mp4-bytes')
+  await worker.request('debug.config', { videoStandIn: false })
 })

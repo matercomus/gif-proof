@@ -2,11 +2,11 @@
 // clipboard and the folder watcher. src/worker.ts wires the real ones; tests pass fakes.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, watch as fsWatch, writeFileSync, type FSWatcher } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, watch as fsWatch, writeFileSync, type FSWatcher } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions } from './core/types.ts'
-import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, Unavailable, WorkspaceInfo } from './protocol.ts'
+import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
 
 /** What src/core/proof-store.ts exports, as far as the worker uses it. */
 export type StoreModule = {
@@ -39,6 +39,8 @@ export const CHUNK_BYTES = 512 * 1024
 const PREFLIGHT_TTL_MS = 60_000
 const PREFLIGHT_TTL_MISSING_MS = 5_000
 const PRESS_TIMEOUT_MS = 25_000
+/** Passed to every automatic start, so what the panel promises is what the recorder does. */
+export const RECORDER_LIMITS: RecorderLimits = { maxFrames: 600, maxSeconds: 600 }
 const STORE_CODES = new Set([
   'no_session',
   'session_active',
@@ -57,12 +59,16 @@ export function panelError(code: PanelErrorCode, message: string): Error {
   return error
 }
 
-/** A sentence, with the store's `hint` (what to do next) after it when it has one. */
-function sentence(err: unknown): string {
+/**
+ * A sentence, with the store's `hint` after it when asked. Store hints are CLI instructions
+ * (`--force`, `snap --label`, `--file`): wrong for the panel and the palette, which have their
+ * own controls. Only ffmpeg_missing keeps its hint, an install command.
+ */
+function sentence(err: unknown, withHint = false): string {
   let message = (err instanceof Error ? err.message : String(err)).replace(/^[a-z_]+: /, '').trim()
   const hint = (err as { hint?: unknown } | null)?.hint
   if (message && !/[.!?]$/.test(message)) message += '.'
-  if (typeof hint === 'string' && hint && !message.includes(hint)) message += ` ${hint}`
+  if (withHint && typeof hint === 'string' && hint && !message.includes(hint)) message += ` ${hint}`
   return message
 }
 
@@ -70,7 +76,7 @@ function sentence(err: unknown): string {
 function toPanelError(err: unknown): Error {
   if (err instanceof Error && 'panelCode' in err) return err
   const code = (err as { code?: unknown } | null)?.code
-  if (typeof code === 'string' && STORE_CODES.has(code)) return panelError(code as PanelErrorCode, sentence(err))
+  if (typeof code === 'string' && STORE_CODES.has(code)) return panelError(code as PanelErrorCode, sentence(err, code === 'ffmpeg_missing'))
   return err instanceof Error ? err : new Error(String(err))
 }
 
@@ -121,13 +127,15 @@ export function createWorker(deps: WorkerDeps) {
   let storeModule: Promise<StoreModule> | null = null
   const stores = new Map<string, Promise<ProofStore>>()
   const preflights = new Map<string, { at: number; value: Promise<Preflight> }>()
-  const debug: DebugConfig = { ffmpegBin: null, workspaceId: null }
+  const debug: DebugConfig = { ffmpegBin: null, workspaceId: null, noClipboard: false, videoStandIn: false }
   // Dev only: a save in the plugin folder restarts the worker, so the overrides outlive it in a file.
   if (deps.configFile) {
     try {
       const saved = JSON.parse(readFileSync(deps.configFile, 'utf8')) as Partial<DebugConfig>
       if (typeof saved.ffmpegBin === 'string') debug.ffmpegBin = saved.ffmpegBin
       if (typeof saved.workspaceId === 'string') debug.workspaceId = saved.workspaceId
+      if (saved.noClipboard === true) debug.noClipboard = true
+      if (saved.videoStandIn === true) debug.videoStandIn = true
     } catch {
       // no saved overrides
     }
@@ -135,7 +143,7 @@ export function createWorker(deps: WorkerDeps) {
   function saveDebug(): void {
     if (!deps.configFile) return
     try {
-      if (!debug.ffmpegBin && !debug.workspaceId) rmSync(deps.configFile, { force: true })
+      if (!debug.ffmpegBin && !debug.workspaceId && !debug.noClipboard && !debug.videoStandIn) rmSync(deps.configFile, { force: true })
       else {
         mkdirSync(dirname(deps.configFile), { recursive: true })
         writeFileSync(deps.configFile, JSON.stringify(debug, null, 2))
@@ -260,7 +268,29 @@ export function createWorker(deps: WorkerDeps) {
     return `![${alt}](${proof.embedPath})`
   }
 
-  async function stateOf(target: Target): Promise<PanelState> {
+  /** Fields a store from before video may leave out, as null; plus the dev stand-in (`videoStandIn`). */
+  function proofOf(p: Proof): Proof {
+    let video = p.video ?? null
+    if (!video && debug.videoStandIn) {
+      const mp4 = p.path.replace(/\.gif$/, '.mp4')
+      try {
+        const st = statSync(mp4)
+        if (mp4 !== p.path && st.isFile())
+          video = { path: mp4, bytes: st.size, fps: 30, durationMs: p.durationMs, width: p.width, height: p.height }
+      } catch {
+        // no MP4 beside the GIF
+      }
+    }
+    return { ...p, video }
+  }
+
+  function preflightOf(p: Preflight): Preflight {
+    const screencast = p.screencast ?? { ok: false, backend: null, reason: 'This proof store cannot record video.' }
+    if (debug.videoStandIn && !screencast.ok) return { ...p, screencast: { ok: true, backend: 'stand-in', reason: 'debug.config videoStandIn' } }
+    return { ...p, screencast }
+  }
+
+  async function stateOf(target: Target, fresh = false): Promise<PanelState> {
     if (!target.ws)
       return {
         workspace: null,
@@ -269,13 +299,24 @@ export function createWorker(deps: WorkerDeps) {
         active: null,
         proofs: [],
         changedAt,
-        debug: { ...debug }
+        debug: { ...debug },
+        recorderLimits: { ...RECORDER_LIMITS }
       }
     const root = target.ws.path
     const store = await storeFor(root)
+    if (fresh) preflights.delete(storeKey(root))
     const [preflight, active, list] = await Promise.all([preflightFor(root, store), store.active(), store.list()])
-    const proofs: ProofCard[] = await Promise.all(list.map(async (p) => ({ ...p, markdown: await markdownFor(p) })))
-    return { workspace: target.ws, unavailable: null, preflight, active, proofs, changedAt, debug: { ...debug } }
+    const proofs: ProofCard[] = await Promise.all(list.map(async (p) => ({ ...proofOf(p), markdown: await markdownFor(p) })))
+    return {
+      workspace: target.ws,
+      unavailable: null,
+      preflight: preflightOf(preflight),
+      active: active ? { ...active, video: active.video ?? null } : null,
+      proofs,
+      changedAt,
+      debug: { ...debug },
+      recorderLimits: { ...RECORDER_LIMITS }
+    }
   }
 
   async function findProof(ws: WorkspaceInfo, id: unknown): Promise<Proof> {
@@ -283,7 +324,7 @@ export function createWorker(deps: WorkerDeps) {
     const store = await storeFor(ws.path)
     const proof = (await store.list()).find((p) => p.id === id)
     if (!proof) throw panelError('not_found', `No proof named ${id} in ${ws.name}; it may have been deleted.`)
-    return proof
+    return proofOf(proof)
   }
 
   // ----- change notifications ---------------------------------------------------------------
@@ -360,7 +401,7 @@ export function createWorker(deps: WorkerDeps) {
       const store = await storeFor(ws.path)
       let text: string
       if (what === 'start') {
-        await store.start({ auto: true })
+        await store.start({ auto: true, ...RECORDER_LIMITS })
         text = `Recording a proof in ${ws.name}: a frame is kept whenever the picture changes; run "Export Proof GIF" to stop and save it.`
       } else if (what === 'snap') {
         const { frame, session, warnings } = await store.snap({ autoStart: true })
@@ -412,20 +453,25 @@ export function createWorker(deps: WorkerDeps) {
 
     panels.handle(
       'proofs.state',
-      guard(async (input) => stateOf(await resolveTarget(wsId(input))))
+      guard(async (input) => stateOf(await resolveTarget(wsId(input)), (input as { fresh?: unknown } | null)?.fresh === true))
     )
 
     panels.handle(
       'proofs.read',
-      guard(async (input: { workspaceId?: string; id: string; offset: number }) => {
+      guard(async (input: { workspaceId?: string; id: string; offset: number; kind?: 'gif' | 'video' }) => {
         const ws = await requireWorkspace(wsId(input))
         const proof = await findProof(ws, input?.id)
+        const kind = input?.kind === 'video' ? 'video' : 'gif'
+        // The MP4 beside the GIF, for proofs recorded as true video; the GIF otherwise.
+        const path = kind === 'video' ? proof.video?.path : proof.path
+        const name = kind === 'video' ? `the video of ${proof.id}` : `${proof.id}.gif`
+        if (!path) throw panelError('not_found', `${proof.id} has no video.`)
         const offset = Number.isInteger(input?.offset) && input.offset >= 0 ? input.offset : 0
-        const size = (await stat(proof.path)).size
-        if (offset > size) throw panelError('invalid', `Offset ${offset} is past the end of ${proof.id}.gif (${size} bytes).`)
+        const size = (await stat(path)).size
+        if (offset > size) throw panelError('invalid', `Offset ${offset} is past the end of ${name} (${size} bytes).`)
         const length = Math.min(CHUNK_BYTES, size - offset)
         const buf = Buffer.alloc(length)
-        const fh = await open(proof.path, 'r')
+        const fh = await open(path, 'r')
         try {
           let read = 0
           while (read < length) {
@@ -455,8 +501,10 @@ export function createWorker(deps: WorkerDeps) {
 
     panels.handle(
       'proofs.start',
-      mutate('start', async (store, input: { auto?: boolean } | null) => {
-        await store.start({ auto: input?.auto !== false })
+      mutate('start', async (store, input: { auto?: boolean; video?: boolean } | null) => {
+        const auto = input?.auto !== false
+        // Video needs the recorder; a manual session never asks for it.
+        await store.start(auto ? { auto, ...RECORDER_LIMITS, ...(input?.video === true ? { video: true } : {}) } : { auto })
         return {}
       })
     )
@@ -472,7 +520,7 @@ export function createWorker(deps: WorkerDeps) {
       'proofs.finish',
       mutate('finish', async (store, input: { fps?: number } | null) => {
         const proof = await store.finish(typeof input?.fps === 'number' ? { fps: input.fps } : {})
-        return { proofId: proof.id }
+        return { proofId: proof.id, warnings: Array.isArray(proof.warnings) ? proof.warnings : [] }
       })
     )
     panels.handle(
@@ -509,7 +557,7 @@ export function createWorker(deps: WorkerDeps) {
       'proofs.copy',
       guard(async (input: { text: string }) => {
         if (typeof input?.text !== 'string') throw panelError('invalid', 'Nothing to copy.')
-        const tool = await copyText(input.text)
+        const tool = debug.noClipboard ? null : await copyText(input.text)
         return { copied: tool !== null, tool }
       })
     )
@@ -530,6 +578,8 @@ export function createWorker(deps: WorkerDeps) {
           }
           debug.workspaceId = v ? v : null
         }
+        if (input && 'noClipboard' in input) debug.noClipboard = input.noClipboard === true
+        if (input && 'videoStandIn' in input) debug.videoStandIn = input.videoStandIn === true
         saveDebug()
         stores.clear()
         preflights.clear()
