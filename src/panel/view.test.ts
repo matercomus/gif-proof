@@ -349,3 +349,8 @@ test('cardOf: a proof with video plays it, shows its length and a video flag', (
   assert.equal(cardOf(proof(), NOW).video, false)
   assert.equal(cardOf(proof({ video: { ...v, durationMs: 0 } }), NOW).duration, '12 s', 'no video length: the GIF\'s')
 })
+
+test('cardOf: copy names the file finish --out made, which Delete removes too', () => {
+  assert.equal(cardOf(proof(), NOW, undefined, 'main').copy, null)
+  assert.equal(cardOf(proof({ embedPath: 'docs/proofs/login.gif' }), NOW, undefined, 'main').copy, 'docs/proofs/login.gif')
+})

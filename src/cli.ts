@@ -45,7 +45,7 @@ Usage:
                          [--out <name.gif>] [--keep-frames] [--worktree <sel>] [--json]
   orca-gif-proof status  [--json]      the recording session and its frames
   orca-gif-proof list    [--json]      finished proofs, newest first
-  orca-gif-proof remove <id>
+  orca-gif-proof remove <id>           delete a proof, and the copy --out made
   orca-gif-proof cancel
   orca-gif-proof doctor  [--json]      check ffmpeg, Orca and video recording
   orca-gif-proof install-skill [--scope worktree|user] [--worktree <sel>] [--json]

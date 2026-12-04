@@ -334,6 +334,8 @@ export type CardView = {
   /** frames · duration · size · dims */
   nums: string
   markdown: string
+  /** The copy `finish --out` put in the repository, which Delete removes too; null when there is none. */
+  copy: string | null
   /** Width / height for the image box before the GIF loads. */
   aspect: number
   /** Changes when the GIF file changes, so the cached bytes are refetched. */
@@ -371,6 +373,7 @@ export function cardOf(proof: ProofCard, now: number, locale?: string, wsBranch?
     dims,
     nums: [frames, duration, size, dims].filter(Boolean).join(' · '),
     markdown: markdownFor(proof),
+    copy: proof.embedPath && !proof.embedPath.startsWith('.orca/gif-proofs/') ? proof.embedPath : null,
     aspect: w / h,
     cacheKey: `${proof.id}:${proof.createdAt}:${proof.bytes}`
   }

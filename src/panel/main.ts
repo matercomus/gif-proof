@@ -871,7 +871,9 @@ function updateCard(li: HTMLElement, card: CardView): void {
     if (confirming) {
       actions.setAttribute('role', 'group')
       actions.setAttribute('aria-label', `Delete ${card.title}?`)
-      const q = el('span', 'confirm-q', 'Delete this proof?')
+      // Delete also removes the copy `finish --out` made, which may be a committed file: say so.
+      const q = el('span', 'confirm-q', card.copy ? 'Delete proof and its copy?' : 'Delete this proof?')
+      if (card.copy) q.title = `Also deletes ${card.copy}`
       actions.replaceChildren(
         q,
         el('span', 'spacer'),
