@@ -681,3 +681,63 @@ test('integration: three lavfi frames become a captioned GIF', { skip: !realFfmp
     await cleanup()
   }
 })
+
+test('review 1: finish ignores stored pointer events from before the session started', async () => {
+  let clock = T0
+  let picture = 0
+  const t = await setup({ browserImage: () => shot(picture), page: () => null }, () => clock)
+  try {
+    const s = await t.store.start()
+    await t.store.autoSnap({ source: 'browser' })
+    clock += 2000
+    picture = 100
+    await t.store.autoSnap({ source: 'browser' })
+    // Stored by an older version that did not filter: one click from a minute before the start.
+    const file = path.join(t.store.dir, s.id, 'session.json')
+    const session = JSON.parse(await readFile(file, 'utf8'))
+    session.pointer = [{ kind: 'click', x: 10, y: 10, at: T0 - 60_000, viewport: { width: 1280, height: 720 } }]
+    await writeFile(file, JSON.stringify(session))
+    const before = t.calls.length
+    await t.store.finish()
+    const gifPass = t.calls.slice(before).filter((c) => c.cmd === 'ffmpeg' && c.args.includes('concat'))
+    assert.ok(gifPass.length > 0)
+    assert.ok(gifPass.every((c) => !c.args.includes('cursor.png')), 'no cursor or ring from the stale click')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 3: --out outside the worktree is refused; a sidecar copy outside it is never deleted', async () => {
+  const t = await setup()
+  const outside = await tempRoot()
+  try {
+    await t.store.start()
+    await t.store.snap({ file: await t.png('a.png') })
+    for (const out of ['../other/x.gif', path.join(outside.root, 'x.gif')]) {
+      await rejectsWith(t.store.finish({ out }), 'invalid', /inside the worktree/)
+    }
+    assert.ok(await t.store.active(), 'the session is untouched')
+    const p = await t.store.finish({ out: 'kept' })
+    // A hand-edited (or old) sidecar names files outside the root.
+    const victim = path.join(outside.root, 'victim.gif')
+    const victimMp4 = path.join(outside.root, 'victim.mp4')
+    await writeFile(victim, 'x')
+    await writeFile(victimMp4, 'x')
+    const side = path.join(t.store.dir, 'kept.json')
+    const j = JSON.parse(await readFile(side, 'utf8'))
+    j.copy = path.relative(t.root, victim)
+    j.video = { file: 'kept.mp4', copy: victimMp4, fps: 30, durationMs: 1, width: 2, height: 2 }
+    await writeFile(side, JSON.stringify(j))
+    // Same-name finish, then remove: neither deletes outside the root.
+    await t.store.start()
+    await t.store.snap({ file: await t.png('b.png') })
+    await t.store.finish({ out: 'kept' })
+    await writeFile(side, JSON.stringify(j))
+    await t.store.remove(p.id)
+    assert.ok(existsSync(victim) && existsSync(victimMp4), 'files outside the worktree survive')
+    assert.ok(!existsSync(path.join(t.store.dir, 'kept.gif')))
+  } finally {
+    await t.cleanup()
+    await outside.cleanup()
+  }
+})

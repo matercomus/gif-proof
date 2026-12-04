@@ -23,7 +23,7 @@ export const DEFAULT_OVERLAP = 3
 export const POINTER_EVERY_MS = 500
 
 export type RecordLoopOptions = {
-  store: Pick<ProofStore, 'dir' | 'autoSnap'> & { pollPointer?: (sessionId: string) => Promise<number> }
+  store: Pick<ProofStore, 'dir' | 'autoSnap'> & { pollPointer?: (sessionId: string) => Promise<number>; stopVideo?: (sessionId: string) => Promise<void> }
   sessionId: string
   settings: RecordSettings
   now?: () => number
@@ -142,6 +142,11 @@ export async function recordLoop(o: RecordLoopOptions): Promise<RecordExit> {
     await pointerLoop.catch(() => {})
     if (reason !== 'session_ended') {
       await markRecorderStopped(dir, o.sessionId, reason, stopReason(reason, o.settings), now()).catch(() => {})
+    }
+    // Stopped by itself: end the screen recording too (it saves on SIGTERM), so it does not run
+    // on for up to maxSeconds. `stopped` is finish, cancel or start --force, which handle video.
+    if (reason === 'max_frames' || reason === 'max_seconds' || reason === 'capture_failed') {
+      await Promise.resolve(o.store.stopVideo?.(o.sessionId)).catch(() => {})
     }
     return { reason, ticks, kept, ...(detail ? { detail } : {}) }
   }

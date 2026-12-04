@@ -249,6 +249,11 @@ export type ProofStoreOptions = {
   isAlive?: (pid: number) => boolean
   stopProcess?: (pid: number) => Promise<void>
   /**
+   * Whether a live pid is still the screen recording helper, before it is signalled. Default:
+   * `/proc/<pid>/cmdline` names gnome-screencast.js on Linux; true elsewhere.
+   */
+  isScreencastHelper?: (pid: number) => Promise<boolean>
+  /**
    * The true screen recording (`start --video`). Defaults: the functions of `screencast.ts`
    * (GNOME). Tests inject fakes; any function left out uses the default.
    */

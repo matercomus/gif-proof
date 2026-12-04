@@ -86,6 +86,8 @@ export const DEFAULT_MAX_WIDTH = 960
 export type RecorderStore = ProofStore & {
   /** One `orca eval` that drains pointer events into session.json; never throws. Answers how many were stored. */
   pollPointer(sessionId: string): Promise<number>
+  /** Stops the session's screen recording, keeping the file; for a recorder that stopped by itself. Never throws. */
+  stopVideo(sessionId: string): Promise<void>
 }
 
 export class ProofError extends Error {
@@ -296,6 +298,16 @@ export async function defaultStopProcess(pid: number, isAlive: (pid: number) => 
   await waitGone(1000)
 }
 
+/**
+ * Whether `pid` is the screen recording helper: on Linux its command line must name
+ * gnome-screencast.js; elsewhere (no /proc) a live pid is taken as the helper, as before.
+ */
+export async function defaultIsScreencastHelper(pid: number): Promise<boolean> {
+  if (process.platform !== 'linux') return true
+  const cmd = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => null)
+  return cmd !== null && cmd.includes('gnome-screencast.js')
+}
+
 /** The recorder notes why it stopped on its own, for `status` and the panel. */
 export async function markRecorderStopped(dir: string, sessionId: string, code: RecorderStopCode, reason: string, at: number): Promise<void> {
   const sdir = path.join(dir, sessionId)
@@ -323,6 +335,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const pluginKey = opts.pluginKey ?? 'local.agent-gif-proof'
   const isAlive = opts.isAlive ?? defaultIsAlive
   const stopProcess = opts.stopProcess ?? ((pid: number) => defaultStopProcess(pid, isAlive))
+  const isScreencastHelper = opts.isScreencastHelper ?? defaultIsScreencastHelper
   const spawnRecorder = opts.spawnRecorder ?? ((session: Session) => defaultSpawnRecorder(session, root))
   // ffprobe sits beside ffmpeg.
   const ffprobeBin = ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
@@ -402,7 +415,27 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   async function killVideo(id: string | null): Promise<void> {
     if (!id) return
     const v = (await readSession(id))?.video
-    if (v && v.pid > 0 && v.pid !== process.pid && isAlive(v.pid)) await stopProcess(v.pid).catch(() => {})
+    if (v && (await helperRunning(v))) await stopProcess(v.pid).catch(() => {})
+  }
+
+  /**
+   * Whether the session's recording helper still runs. The helper can stop by itself (max
+   * seconds, stream closed) and its pid be reused later, so a pid that is alive is not enough:
+   * the log must not say it stopped, and the process must be the helper.
+   */
+  async function helperRunning(v: VideoRecording): Promise<boolean> {
+    if (!(v.pid > 0) || v.pid === process.pid || !isAlive(v.pid)) return false
+    if (/"event"\s*:\s*"stopped"/.test(await readFile(v.log, 'utf8').catch(() => ''))) return false
+    return isScreencastHelper(v.pid)
+  }
+
+  /**
+   * Stops the helper, when it still runs, so it saves the recording; keeps the file. For the
+   * recorder when it stops by itself, so the video ends with the stills. Never throws.
+   */
+  async function stopVideo(sessionId: string): Promise<void> {
+    const v = (await readSession(sessionId))?.video
+    if (v && (await helperRunning(v))) await sc.stop(handle(v)).catch(() => null)
   }
 
   async function dropActive(id: string | null): Promise<void> {
@@ -749,7 +782,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       if (!events?.length) return 0
       let added = 0
       await updateSession(sessionId, (s) => {
-        const fresh = thinPointer(events, s.pointer[s.pointer.length - 1] ?? null)
+        // The page keeps its listeners after a session ends: events from before this one are stale.
+        const fresh = thinPointer(events.filter((e) => e.at >= s.startedAt), s.pointer[s.pointer.length - 1] ?? null)
         added = fresh.length
         s.pointer = [...s.pointer, ...fresh].sort((a, b) => a.at - b.at)
       })
@@ -824,7 +858,21 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     if (!NAME_RE.test(id) || id === 'active') {
       throw new ProofError('invalid', `Bad proof name: ${path.basename(withExt)}`, 'Use letters, digits, dot, dash and underscore, e.g. --out login-flow.gif.')
     }
-    return { id, copy: hasFolder ? path.resolve(root, withExt) : null }
+    if (!hasFolder) return { id, copy: null }
+    const copy = path.resolve(root, withExt)
+    if (!inRoot(path.relative(root, copy))) {
+      throw new ProofError('invalid', `The copy ${copy} is outside the worktree ${root}`, 'Give --out a path inside the worktree, e.g. docs/proofs/login-flow.gif.')
+    }
+    return { id, copy }
+  }
+
+  /** The absolute path of a root-relative path, or null when it points outside the root. */
+  function inRoot(rel: unknown): string | null {
+    if (typeof rel !== 'string' || !rel || path.isAbsolute(rel)) return null
+    const abs = path.resolve(root, rel)
+    const back = path.relative(root, abs)
+    if (!back || back === '..' || back.startsWith(`..${path.sep}`) || path.isAbsolute(back)) return null
+    return abs
   }
 
   /** Runs `fn` over `items` with at most `limit` at a time, in order of results. */
@@ -868,7 +916,19 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const msg = (err: unknown) => String((err as Error)?.message ?? err).replace(/\.$/, '')
     let file: string
     try {
-      file = (await sc.stop(handle(video))).file
+      if (await helperRunning(video)) file = (await sc.stop(handle(video))).file
+      else {
+        // Stopped already (a limit, the recorder, an earlier finish): never signal its old pid.
+        const log = await readFile(video.log, 'utf8').catch(() => '')
+        const stopped = log.split('\n').filter((l) => /"event"\s*:\s*"stopped"/.test(l)).at(-1)
+        let named: unknown = null
+        try {
+          named = stopped ? JSON.parse(stopped).file : null
+        } catch {}
+        file = typeof named === 'string' && named ? named : video.file
+        const size = (await stat(file).catch(() => null))?.size ?? 0
+        if (!size) throw new Error(`the recording ${file} is missing or empty`)
+      }
     } catch (err) {
       return { ok: false, reason: `the recording is missing or unreadable (${msg(err)})` }
     }
@@ -913,15 +973,12 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   /**
    * Stops the screen recording, when it still runs, and deletes the raw recording and its
-   * log. Runs at the end of every finish, kept frames or not, success or failure.
+   * log. Runs at the end of every successful finish, kept frames or not.
    */
-  async function dropVideo(id: string, video: VideoRecording): Promise<void> {
-    if (video.pid > 0 && video.pid !== process.pid && isAlive(video.pid)) await stopProcess(video.pid).catch(() => {})
+  async function dropVideo(video: VideoRecording): Promise<void> {
+    if (await helperRunning(video)) await stopProcess(video.pid).catch(() => {})
     const base = video.file.replace(/\.(mp4|mkv|webm)$/i, '')
     for (const f of [video.file, video.log, `${base}.mp4`, `${base}.mkv`, `${base}.webm`]) await rm(f, { force: true }).catch(() => {})
-    await updateSession(id, (s) => {
-      s.video = null
-    }).catch(() => null)
   }
 
   async function finish(o: FinishOptions = {}): Promise<Proof> {
@@ -932,20 +989,26 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     if (opt.fps !== null && before.video) {
       throw new ProofError('invalid', 'This session records video, which keeps its own timing, so fps does not apply', 'Finish without --fps.')
     }
-    if (before.frames.length === 0 && !before.recorder) throw noFrames()
+    if (before.frames.length === 0) {
+      // Nothing is stopped: a running recorder (and video) keeps going until a frame lands.
+      if (before.recorder) {
+        throw new ProofError('no_frames', 'The session has no frames yet; the recorder is still running', 'Wait until the picture changes, or capture one with `orca-gif-proof snap --label "..."`, then finish again.')
+      }
+      throw noFrames()
+    }
     if (await ffmpegMissing()) throw new ProofError('ffmpeg_missing', `ffmpeg (${ffmpegBin}) was not found`, installHint())
+    // A bad name or copy path is refused before anything is stopped.
+    const named = await target(o.out, now())
     // Stop the recorder first, so no frame lands while the GIF is built; then read the frames.
     await stopRecorder(before.id)
     const session = await readSession(before.id)
-    const video = session?.video ?? before.video
-    try {
-      if (!session) throw new ProofError('no_session', 'The session ended before it could be finished')
-      if (session.frames.length === 0) throw noFrames()
-      return await build(session, video)
-    } finally {
-      // The raw recording can show more than the page: it goes in every case.
-      if (video) await dropVideo(before.id, video)
-    }
+    if (!session) throw new ProofError('no_session', 'The session ended before it could be finished')
+    if (session.frames.length === 0) throw noFrames()
+    const video = session.video
+    const proof = await build(session, video)
+    // Only a finished proof lets the raw recording go; after a failure it stays for a retry.
+    if (video) await dropVideo(video)
+    return proof
 
     async function build(session: Session, video: VideoRecording | null): Promise<Proof> {
       const sdir = sessionDir(session.id)
@@ -961,7 +1024,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       if (cut?.ok) warnings.push(...cut.warnings)
 
       const createdAt = now()
-      const { id, copy } = await target(o.out, createdAt)
+      // Checked again: another finish may have taken the default name meanwhile.
+      const { id, copy } = o.out ? named : await target(o.out, createdAt)
       const partial = path.join(dir, `.${id}.gif.partial`)
       const partialMp4 = path.join(dir, `.${id}.mp4.partial`)
       let durationMs: number
@@ -990,8 +1054,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       const mp4CopyOf = (gifCopy: string) => gifCopy.replace(/\.gif$/i, '.mp4')
       // An explicit name replaces an older proof of that name, its video and copies included.
       const old = await readJson<Sidecar>(path.join(dir, `${id}.json`))
-      if (old?.copy && path.resolve(root, old.copy) !== copy) await rm(path.resolve(root, old.copy), { force: true })
-      if (old?.video?.copy && (!cut?.ok || !copy || path.resolve(root, old.video.copy) !== mp4CopyOf(copy))) await rm(path.resolve(root, old.video.copy), { force: true })
+      const oldCopy = inRoot(old?.copy)
+      const oldMp4Copy = inRoot(old?.video?.copy)
+      const mp4Copy = copy && cut?.ok ? mp4CopyOf(copy) : null
+      if (oldCopy && oldCopy !== copy) await rm(oldCopy, { force: true })
+      if (oldMp4Copy && oldMp4Copy !== mp4Copy) await rm(oldMp4Copy, { force: true })
+      // Never overwrite an MP4 beside the copy that is not this proof's own.
+      const mp4Blocked = !!mp4Copy && mp4Copy !== oldMp4Copy && (await exists(mp4Copy))
+      if (mp4Blocked) warnings.push(`${toPosix(path.relative(root, mp4Copy))} already exists and is not this proof's, so the MP4 was not copied there; it is at ${toPosix(path.relative(root, mp4))}.`)
       await rename(partial, gif)
       if (cut?.ok) await rename(partialMp4, mp4)
       else await rm(mp4, { force: true })
@@ -1004,9 +1074,9 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         await copyFile(gif, copy)
         copyRel = toPosix(path.relative(root, copy))
         embedPath = copyRel
-        if (cut?.ok) {
-          await copyFile(mp4, mp4CopyOf(copy))
-          videoCopyRel = toPosix(path.relative(root, mp4CopyOf(copy)))
+        if (mp4Copy && !mp4Blocked) {
+          await copyFile(mp4, mp4Copy)
+          videoCopyRel = toPosix(path.relative(root, mp4Copy))
         }
       }
       const sidecar: Sidecar = {
@@ -1110,9 +1180,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         const { starts, total } = frameStarts(durations)
         durationMs = total
         const ats = frames.map((f) => f.at)
+        // Sessions stored before the poll filtered stale events: drop those from before the start.
+        const pointer = session.pointer.filter((e) => e.at >= session.startedAt)
         const drawCursor =
-          opt.cursor && frames.every((f) => f.source === 'browser') && session.pointer.some((e) => e.kind === 'click' || e.kind === 'input')
-        const plan = drawCursor ? cursorPlan(session.pointer, (t) => eventGifTime(t, ats, durations, starts), { ...size, total }) : null
+          opt.cursor && frames.every((f) => f.source === 'browser') && pointer.some((e) => e.kind === 'click' || e.kind === 'input')
+        const plan = drawCursor ? cursorPlan(pointer, (t) => eventGifTime(t, ats, durations, starts), { ...size, total }) : null
         const list = entries(durations, plan ? motionIntervals(plan) : [])
         await writeFile(path.join(sdir, 'timeline.ffconcat'), concatList(list, (i) => preparedName(i + 1)))
         const overlays: string[] = []
@@ -1163,12 +1235,12 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const side = path.join(dir, `${pid}.json`)
     const s = await readJson<Sidecar>(side)
     if (!s && !(await exists(gif))) throw new ProofError('not_found', `No proof named ${pid}`, 'See `orca-gif-proof list`.')
-    if (s?.copy) await rm(path.resolve(root, s.copy), { force: true })
-    if (s?.video?.copy) await rm(path.resolve(root, s.video.copy), { force: true })
+    // Only inside the worktree: an old or hand-edited sidecar cannot delete anything else.
+    for (const c of [inRoot(s?.copy), inRoot(s?.video?.copy)]) if (c) await rm(c, { force: true })
     await rm(path.join(dir, `${pid}.mp4`), { force: true })
     await rm(gif, { force: true })
     await rm(side, { force: true })
   }
 
-  return { root, dir, preflight, start, snap, autoSnap, pollPointer, finish, cancel, active, list, remove }
+  return { root, dir, preflight, start, snap, autoSnap, pollPointer, stopVideo, finish, cancel, active, list, remove }
 }

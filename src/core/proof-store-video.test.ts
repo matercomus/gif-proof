@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { createProofStore, ProofError } from './proof-store.ts'
+import { createProofStore, defaultIsScreencastHelper, ProofError } from './proof-store.ts'
 import { ScreencastError, type LocateResult, type StartOptions as ScStart } from './screencast.ts'
 import type { ProofStoreOptions, ScreencastFns } from './types.ts'
 import { fakeRun, shot, tempRoot, type FakeOptions } from './test-helpers.ts'
@@ -16,15 +16,15 @@ const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
 const VIDEO_PID = 777
 const RECORDER_PID = 4242
 
-type Log = { start: ScStart[]; stills: string[]; stop: number; locate: Parameters<ScreencastFns['locate']>[1][]; render: Parameters<ScreencastFns['render']>[1][] }
+type Log = { signalled: number[]; start: ScStart[]; stills: string[]; stop: number; locate: Parameters<ScreencastFns['locate']>[1][]; render: Parameters<ScreencastFns['render']>[1][] }
 
-async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; startErr?: Error; locate?: LocateResult; stopErr?: Error; renderErr?: Error } = {}) {
+async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; startErr?: Error; locate?: LocateResult; stopErr?: Error; renderErr?: Error; isHelper?: (pid: number) => Promise<boolean> } = {}) {
   const { root, cleanup } = await tempRoot()
   let clock = T0
   let picture = 0
   const f = fakeRun({ browserImage: () => shot(picture), page: () => ({ url: 'http://x/', title: 'Page' }), ...o.fake })
   const alive = new Set<number>()
-  const log: Log = { start: [], stills: [], stop: 0, locate: [], render: [] }
+  const log: Log = { signalled: [], start: [], stills: [], stop: 0, locate: [], render: [] }
   const sc: Partial<ScreencastFns> = {
     detect: async () => ({ ok: true, backend: 'gnome-window', fallback: null, reason: 'Mutter can record the focused window.', gjs: 'gjs', helper: 'h.js' }),
     start: async (s) => {
@@ -42,6 +42,7 @@ async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; start
     },
     stop: async (h) => {
       log.stop++
+      log.signalled.push(h.pid)
       alive.delete(h.pid)
       if (o.stopErr) throw o.stopErr
       return { file: h.file, ok: true, reason: 'signal', bytes: 9, cpuMs: null }
@@ -73,7 +74,9 @@ async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; start
       return RECORDER_PID
     },
     isAlive: (pid) => alive.has(pid),
+    isScreencastHelper: (pid) => (o.isHelper ? o.isHelper(pid) : Promise.resolve(true)),
     stopProcess: async (pid) => {
+      log.signalled.push(pid)
       alive.delete(pid)
     },
   }
@@ -293,26 +296,6 @@ test('the raw recording is deleted on keep-frames, cancel, start --force and a f
       await t.cleanup()
     }
   }
-  // A finish that fails after stopping still deletes it; the session stays for a retry.
-  {
-    const t = await setup({
-      locate: { ok: false, reason: 'miss', score: 0 },
-      fake: { override: (c) => (c.cmd === 'ffmpeg' && c.args.includes('palettegen=stats_mode=full:max_colors=256') ? { code: 1, stdout: '', stderr: 'boom' } : undefined) },
-    })
-    try {
-      const s = await t.store.start({ auto: true, video: true })
-      const sdir = path.join(t.store.dir, s.id)
-      await t.record()
-      await assert.rejects(t.store.finish(), (e: unknown) => e instanceof ProofError && e.code === 'encode_failed')
-      assert.deepEqual(raw(sdir), [])
-      assert.ok(!t.alive.has(VIDEO_PID))
-      const after = await t.store.active()
-      assert.equal(after?.video, null, 'status no longer claims a recording')
-      assert.equal(after?.frames.length, 3)
-    } finally {
-      await t.cleanup()
-    }
-  }
 })
 
 test('finish --fps with a video session is refused before anything stops', async () => {
@@ -378,4 +361,141 @@ test('locateMoments: needs a long still stretch, verifies far away, keeps one si
   assert.ok(m)
   assert.equal(m.first.index, 0)
   assert.equal(m.verify.index, 0, 'falls back to the end of the first stretch')
+})
+
+test('review 2: a failed finish keeps the recording, and the retry cuts the video from it', async () => {
+  let failPalette = true
+  const o: Parameters<typeof setup>[0] = {
+    locate: { ok: false, reason: 'miss', score: 0 },
+    fake: { override: (c) => (failPalette && c.cmd === 'ffmpeg' && c.args.includes('palettegen=stats_mode=full:max_colors=256') ? { code: 1, stdout: '', stderr: 'boom' } : undefined) },
+  }
+  const t = await setup(o)
+  try {
+    const s = await t.store.start({ auto: true, video: true })
+    const sdir = path.join(t.store.dir, s.id)
+    await t.record()
+    await assert.rejects(t.store.finish(), (e: unknown) => e instanceof ProofError && e.code === 'encode_failed')
+    assert.ok(existsSync(path.join(sdir, 'screen.mkv')), 'the raw recording stays for a retry')
+    assert.ok((await t.store.active())?.video, 'the session still names it')
+    failPalette = false
+    o.locate = undefined // the page is found this time
+    const p = await t.store.finish()
+    assert.ok(p.video, 'the retry cut the video')
+    assert.equal(t.log.stop, 1, 'the stopped helper is not signalled again')
+    assert.ok(!existsSync(sdir))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 2: a bad --out name is refused before the recorder or the video stops', async () => {
+  const t = await setup()
+  try {
+    const s = await t.store.start({ auto: true, video: true })
+    await t.record()
+    await assert.rejects(t.store.finish({ out: 'bad name!.gif' }), (e: unknown) => e instanceof ProofError && e.code === 'invalid')
+    assert.ok(t.alive.has(VIDEO_PID) && t.alive.has(RECORDER_PID), 'both still record')
+    assert.deepEqual(t.log.signalled, [])
+    assert.ok(existsSync(path.join(t.store.dir, s.id, 'screen.mkv')))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 2: a retry whose recording is gone says the video was lost', async () => {
+  const t = await setup()
+  try {
+    const s = await t.store.start({ auto: true, video: true })
+    await t.record()
+    t.alive.delete(VIDEO_PID) // the helper stopped by itself
+    await writeFile(path.join(t.store.dir, s.id, 'screen.mkv'), '') // and its file is empty
+    const p = await t.store.finish()
+    assert.equal(p.video, null)
+    assert.match(p.warnings?.join('\n') ?? '', /Video was dropped, so the GIF is built from the stills: the recording is missing or unreadable/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 3: an MP4 beside the copy that is not this proof\'s is never overwritten', async () => {
+  const t = await setup()
+  try {
+    await mkdir(path.join(t.root, 'docs'), { recursive: true })
+    await writeFile(path.join(t.root, 'docs', 'menu.mp4'), 'someone else')
+    await t.store.start({ auto: true, video: true })
+    await t.record()
+    const p = await t.store.finish({ out: 'docs/menu.gif' })
+    assert.equal(await readFile(path.join(t.root, 'docs', 'menu.mp4'), 'utf8'), 'someone else')
+    assert.match(p.warnings?.join('\n') ?? '', /docs\/menu\.mp4 already exists and is not this proof's, so the MP4 was not copied there/)
+    assert.equal(JSON.parse(await readFile(path.join(t.store.dir, 'menu.json'), 'utf8')).video.copy, null)
+    assert.ok(p.video, 'the MP4 beside the GIF in .orca/gif-proofs is still written')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 4: finish before the first frame leaves the recorder and the video running', async () => {
+  const t = await setup()
+  try {
+    await t.store.start({ auto: true, video: true })
+    await assert.rejects(t.store.finish(), (e: unknown) => e instanceof ProofError && e.code === 'no_frames' && /still running/.test(e.message) && /Wait until the picture changes/.test(e.hint ?? ''))
+    assert.deepEqual(t.log.signalled, [], 'nothing was stopped')
+    const s = await t.store.active()
+    assert.equal(s?.recorder?.pid, RECORDER_PID)
+    assert.equal(s?.video?.pid, VIDEO_PID)
+    assert.ok(existsSync(s!.video!.file))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 5: a video pid that is no longer the helper is never signalled', async () => {
+  // The pid now belongs to another process.
+  const t = await setup({ isHelper: async () => false })
+  try {
+    await t.store.start({ auto: true, video: true })
+    await t.store.cancel()
+    assert.deepEqual(t.log.signalled, [RECORDER_PID], 'cancel: only the recorder')
+    await t.store.start({ auto: true, video: true })
+    await t.store.start({ auto: true, video: true, force: true })
+    assert.ok(!t.log.signalled.includes(VIDEO_PID), 'start --force: not the video pid')
+    await t.record()
+    const p = await t.store.finish()
+    assert.ok(p.video, 'finish reads the stopped recording from disk instead')
+    assert.equal(t.log.stop, 0)
+    assert.ok(!t.log.signalled.includes(VIDEO_PID), 'finish: not the video pid')
+  } finally {
+    await t.cleanup()
+  }
+  // The helper's log says it stopped by itself (max seconds): the pid is not signalled either.
+  const u = await setup()
+  try {
+    const s = await u.store.start({ auto: true, video: true })
+    await writeFile(s.video!.log, '{"event":"started"}\n{"event":"stopped","reason":"max_seconds","ok":true}\n')
+    await u.store.cancel()
+    assert.deepEqual(u.log.signalled, [RECORDER_PID])
+  } finally {
+    await u.cleanup()
+  }
+  if (process.platform === 'linux') {
+    assert.equal(await defaultIsScreencastHelper(process.pid), false, 'a node process is not the helper')
+    assert.equal(await defaultIsScreencastHelper(2 ** 22 + 12345), false, 'no such process')
+  }
+})
+
+test('review 6: stopVideo ends the helper with a clean stop and keeps the file', async () => {
+  const t = await setup()
+  try {
+    const s = await t.store.start({ auto: true, video: true })
+    await t.store.stopVideo(s.id)
+    assert.equal(t.log.stop, 1, 'stopped through screencast stop (SIGTERM, waits for the file)')
+    assert.ok(!t.alive.has(VIDEO_PID))
+    assert.ok(existsSync(s.video!.file), 'the file stays for finish')
+    await t.store.stopVideo(s.id)
+    assert.equal(t.log.stop, 1, 'a stopped helper is not stopped twice')
+    await t.record()
+    assert.ok((await t.store.finish()).video, 'finish still cuts the video')
+  } finally {
+    await t.cleanup()
+  }
 })

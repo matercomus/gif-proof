@@ -197,14 +197,17 @@ test('finish, cancel and start --force stop the recorder before touching frames'
 })
 
 test('finish picks up the frame the recorder wrote while it was being stopped', async () => {
-  const t = await setup({ browserImage: () => shot(0), page: () => null })
+  let picture = 0
+  const t = await setup({ browserImage: () => shot(picture), page: () => null })
   try {
     await t.store.start({ auto: true })
+    await t.store.autoSnap()
+    picture = 100
     const store2 = createProofStore({ root: t.root, run: t.run, now: () => T0, isAlive: () => true, stopProcess: async () => {
       await t.store.autoSnap() // the recorder finishes its tick, then exits
     } })
     const p = await store2.finish()
-    assert.equal(p.frameCount, 1)
+    assert.equal(p.frameCount, 2)
   } finally {
     await t.cleanup()
   }
@@ -435,7 +438,8 @@ test('overlap: a failed capture does not block the ones after it', async () => {
     try {
       await store2.start()
       const r = await Promise.allSettled([0, 1, 2].map(() => store2.autoSnap({ source: 'browser' })))
-      assert.deepEqual(r.map((x) => x.status), ['fulfilled', 'rejected', 'fulfilled'])
+      // Which call reaches `orca screenshot` second depends on scheduling under load, so count.
+      assert.deepEqual(r.map((x) => x.status).sort(), ['fulfilled', 'fulfilled', 'rejected'])
       assert.deepEqual((await store2.active())!.frames.map((f) => f.file), ['frame-001.png', 'frame-002.png'])
     } finally {
       await t2.cleanup()
@@ -514,12 +518,13 @@ test('pollPointer drains through orca eval, thins, and stores; every failure is 
   let reply: () => { code: number; stdout: string; stderr: string } | Promise<never> = () => ({ code: 0, stdout: '', stderr: '' })
   const { root, cleanup } = await tempRoot()
   const f = fakeRun({ override: async (c) => (c.cmd === 'orca' && c.args[0] === 'eval' ? reply() : undefined) })
-  let clock = T0
+  let clock = T0 - 1000 // the session starts before the events below
   const store = createProofStore({ root, run: f.run, now: () => clock, ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
   const drain = (ev: unknown[], pageNow = T0) =>
     ({ code: 0, stdout: JSON.stringify({ ok: true, result: { result: JSON.stringify({ w: 1000, h: 800, now: pageNow, ev }), origin: 'x' } }), stderr: '' })
   try {
     const s = await store.start()
+    clock = T0
     reply = () => drain([
       { k: 'move', x: 1, y: 1, t: T0 - 900 },
       { k: 'move', x: 2, y: 1, t: T0 - 800 }, // too soon and too close
@@ -570,4 +575,45 @@ test('default isAlive and stopProcess on a real child process', async () => {
   await exited
   assert.equal(defaultIsAlive(pid), false)
   assert.equal(defaultIsAlive(2 ** 22 + 12345), false)
+})
+
+test('review 6: a recorder that stops by itself stops the screen recording; a signal or a gone session does not', async () => {
+  const t = await setup()
+  try {
+    const s = await t.store.start()
+    const cases: { want: boolean; run: (store: Parameters<typeof recordLoop>[0]['store']) => Promise<unknown> }[] = [
+      // max_seconds: the clock is past the limit at the first check.
+      { want: true, run: (store) => { let clock = T0; return recordLoop({ store, sessionId: s.id, settings, now: () => (clock += 700_000), sleep: async () => {}, overlap: 1, pointer: null, tick: async () => tickOk(false) }) } },
+      // capture_failed.
+      { want: true, run: (store) => recordLoop({ store, sessionId: s.id, settings, sleep: async () => {}, overlap: 1, pointer: null, tick: async () => { throw new ProofError('capture_failed', 'x') } }) },
+      // stopped by a signal: finish, cancel or start --force deal with the video.
+      { want: false, run: (store) => { const c = new AbortController(); c.abort(); return recordLoop({ store, sessionId: s.id, settings, signal: c.signal, sleep: async () => {}, overlap: 1, pointer: null, tick: async () => tickOk(false) }) } },
+    ]
+    for (const c of cases) {
+      const calls: string[] = []
+      await c.run({ dir: t.store.dir, autoSnap: t.store.autoSnap, stopVideo: async (id: string) => void calls.push(id) })
+      assert.deepEqual(calls, c.want ? [s.id] : [], `want ${c.want}`)
+    }
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('review 1: pollPointer drops events from before the session started', async () => {
+  const { root, cleanup } = await tempRoot()
+  const drain = (ev: unknown[]) => ({ code: 0, stdout: JSON.stringify({ ok: true, result: { result: JSON.stringify({ w: 1000, h: 800, now: T0 + 2000, ev }) } }), stderr: '' })
+  const f = fakeRun({ override: async (c) => (c.cmd === 'orca' && c.args[0] === 'eval' ? drain([
+    { k: 'click', x: 10, y: 10, t: T0 - 60_000 }, // left in sessionStorage by an earlier session
+    { k: 'click', x: 500, y: 600, t: T0 + 1000 },
+  ]) : undefined) })
+  let clock = T0
+  const store = createProofStore({ root, run: f.run, now: () => clock, ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+  try {
+    const s = await store.start()
+    clock = T0 + 2000
+    assert.equal(await store.pollPointer(s.id), 1)
+    assert.deepEqual((await store.active())!.pointer.map((e) => [e.x, e.at]), [[500, T0 + 1000]])
+  } finally {
+    await cleanup()
+  }
 })
