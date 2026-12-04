@@ -4,7 +4,7 @@
 > panel can change without notice, and parts listed under "In progress" do not work yet. It is
 > not published to any plugin registry. Use it to try the idea, not to depend on it.
 
-An [Orca](https://www.orca.so) plugin that lets coding agents record a short GIF of their
+An Orca plugin that lets coding agents record a short GIF of their
 work, so you can watch what they did instead of re-running it. The agent runs two commands,
 `start` and `finish`; a background recorder captures the browser tab in between. The
 **GIF Proofs** panel in Orca's sidebar shows the results for the focused worktree.
