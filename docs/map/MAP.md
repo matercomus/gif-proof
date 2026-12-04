@@ -45,5 +45,6 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
   always named, delete behind an inline confirm.
 - [Automatic capture](tickets/10-automatic-capture.md): `start` launches a recorder that
   keeps a frame whenever the picture changes; `snap` becomes optional.
-
-- **11 Video feel** ([ticket](tickets/11-video-feel.md)): capture about 4 frames a second, play frames with their real timing, draw a gliding cursor and click rings from pointer events read off the page. Still a GIF.
+- [Video feel](tickets/11-video-feel.md): capture about 4 frames a second, play frames with
+  their real timing, draw a gliding cursor and click rings from pointer events read off the
+  page. Still a GIF.
