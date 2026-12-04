@@ -1,0 +1,24 @@
+#!/usr/bin/env node
+// Shim for the orca-gif-proof CLI: checks Node, then runs src/cli.ts with Node's built-in
+// TypeScript type stripping. Resolves its own symlink, so it works from any cwd and any link.
+'use strict'
+const { realpathSync } = require('node:fs')
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+
+const [major, minor] = process.versions.node.split('.').map(Number)
+if (major < 22 || (major === 22 && minor < 18)) {
+  process.stderr.write(`orca-gif-proof needs Node 22.18 or newer (found ${process.versions.node}).\n`)
+  process.exit(1)
+}
+
+const cli = path.join(path.dirname(realpathSync(__filename)), '..', 'src', 'cli.ts')
+import(pathToFileURL(cli).href)
+  .then((m) => m.main(process.argv.slice(2)))
+  .then((code) => {
+    process.exitCode = code
+  })
+  .catch((err) => {
+    process.stderr.write(`orca-gif-proof: ${err && err.stack ? err.stack : err}\n`)
+    process.exitCode = 1
+  })
