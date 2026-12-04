@@ -16,7 +16,9 @@ import type {
   ProofErrorCode,
   ProofStore,
   ProofStoreOptions,
+  PointerEvent,
   Recorder,
+  RecorderStopCode,
   AutoSnapResult,
   Run,
   RunResult,
@@ -26,16 +28,21 @@ import type {
   StartOptions,
 } from './types.ts'
 import {
-  captionArgs,
   captionLeftText,
   clockText,
   drawtextHint,
+  finalDelayCs,
   frameName,
   gifArgs,
   installHint,
-  normalizeArgs,
+  outputSize,
   paletteArgs,
   pngSize,
+  prepareArgs,
+  preparedName,
+  realGifArgs,
+  realPaletteArgs,
+  realScript,
   SIG_HEIGHT,
   SIG_WIDTH,
   signatureArgs,
@@ -43,6 +50,38 @@ import {
   visiblyChanged,
 } from './ffmpeg.ts'
 import { captureBrowser, captureFile, captureWindow, type CaptureEnv, type CaptureOutcome } from './capture.ts'
+import {
+  concatList,
+  cursorPlan,
+  DEFAULT_MAX_HOLD_MS,
+  entries,
+  frameDurations,
+  frameStarts,
+  motionIntervals,
+  overlayScript,
+  stickyLabels,
+  eventGifTime,
+} from './timeline.ts'
+import { cursorHeight, cursorSprite, ringSprites } from './sprites.ts'
+import { parsePointerReply, pointerEvalArgs, thinPointer } from './pointer.ts'
+
+/** GitHub refuses images above this size in Markdown, so `finish` warns past it. */
+export const GIF_WARN_BYTES = 10 * 1024 * 1024
+/** Recorder defaults. */
+export const DEFAULT_INTERVAL_MS = 250
+export const MIN_INTERVAL_MS = 100
+export const DEFAULT_MAX_FRAMES = 600
+export const DEFAULT_MAX_SECONDS = 600
+export const DEFAULT_MAX_WIDTH = 960
+
+/**
+ * What the recorder process needs beyond the public store: drain the page's pointer events
+ * into the session. Not part of `ProofStore` because only the recorder calls it.
+ */
+export type RecorderStore = ProofStore & {
+  /** One `orca eval` that drains pointer events into session.json; never throws. Answers how many were stored. */
+  pollPointer(sessionId: string): Promise<number>
+}
 
 export class ProofError extends Error {
   code: ProofErrorCode
@@ -181,6 +220,7 @@ type Sidecar = {
   branch: string | null
   frameCount: number
   fps: number
+  durationMs: number
   width: number
   height: number
   labels: string[]
@@ -236,7 +276,7 @@ export async function defaultStopProcess(pid: number, isAlive: (pid: number) => 
 }
 
 /** The recorder notes why it stopped on its own, for `status` and the panel. */
-export async function markRecorderStopped(dir: string, sessionId: string, reason: string, at: number): Promise<void> {
+export async function markRecorderStopped(dir: string, sessionId: string, code: RecorderStopCode, reason: string, at: number): Promise<void> {
   const sdir = path.join(dir, sessionId)
   const file = path.join(sdir, 'session.json')
   if (!(await exists(sdir))) return
@@ -244,14 +284,14 @@ export async function markRecorderStopped(dir: string, sessionId: string, reason
     const s = await readJson<Session>(file)
     if (!s) return
     s.recorder = null
-    s.recorderStopped = { reason, at }
+    s.recorderStopped = { code, reason, at }
     await writeJsonAtomic(file, s)
   })
 }
 
 // ---------------------------------------------------------------- the store
 
-export function createProofStore(opts: ProofStoreOptions): ProofStore {
+export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const root = path.resolve(opts.root)
   const dir = path.join(root, '.orca', 'gif-proofs')
   const run = opts.run ?? realRun
@@ -282,7 +322,8 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
   async function readSession(id: string): Promise<Session | null> {
     const s = await readJson<Session>(sessionFile(id))
     if (!s || !Array.isArray(s.frames)) return null
-    return { ...s, frames: s.frames.map((f) => ({ ...f, auto: f.auto === true })), recorder: s.recorder ?? null }
+    const frames = s.frames.map((f) => ({ file: f.file, label: f.label ?? null, at: f.at, source: f.source, auto: f.auto === true }))
+    return { ...s, frames, recorder: s.recorder ?? null, pointer: Array.isArray(s.pointer) ? s.pointer : [] }
   }
 
   /** The stored session with `recorder` cleared unless its process is alive. */
@@ -330,11 +371,11 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
   }
 
   function recorderSettings(o: StartOptions): Omit<Recorder, 'pid' | 'startedAt'> {
-    const intervalMs = o.intervalMs ?? 1000
+    const intervalMs = o.intervalMs ?? DEFAULT_INTERVAL_MS
     const source = o.source ?? 'auto'
-    const maxFrames = o.maxFrames ?? 120
-    const maxSeconds = o.maxSeconds ?? 600
-    if (!Number.isFinite(intervalMs) || intervalMs < 250) throw new ProofError('invalid', `The interval must be at least 250 ms, got ${intervalMs}`)
+    const maxFrames = o.maxFrames ?? DEFAULT_MAX_FRAMES
+    const maxSeconds = o.maxSeconds ?? DEFAULT_MAX_SECONDS
+    if (!Number.isFinite(intervalMs) || intervalMs < MIN_INTERVAL_MS) throw new ProofError('invalid', `The interval must be at least ${MIN_INTERVAL_MS} ms, got ${intervalMs}`)
     if (!['auto', 'browser', 'window'].includes(source)) throw new ProofError('invalid', `The recorder source must be auto, browser or window, got ${source}`)
     if (!Number.isInteger(maxFrames) || maxFrames < 1) throw new ProofError('invalid', `maxFrames must be a whole number above 0, got ${maxFrames}`)
     if (!Number.isFinite(maxSeconds) || maxSeconds <= 0) throw new ProofError('invalid', `maxSeconds must be above 0, got ${maxSeconds}`)
@@ -363,6 +404,7 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
       branch: await branch(),
       frames: [],
       recorder: null,
+      pointer: [],
     }
     await mkdir(sessionDir(session.id))
     await writeJsonAtomic(sessionFile(session.id), session)
@@ -434,27 +476,6 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     return source
   }
 
-  /** Draws the caption bar into `out`; null when done, else a warning. */
-  async function caption(sdir: string, raw: string, out: string, step: number, label: string | null, at: number): Promise<string | null> {
-    const size = pngSize(await readFile(path.join(sdir, raw)))
-    if (!size) return 'The frame is not a readable PNG, so it has no caption.'
-    const base = raw.replace(/\.png$/, '')
-    const leftFile = `${base}-left.txt`
-    const rightFile = `${base}-right.txt`
-    await writeFile(path.join(sdir, leftFile), captionLeftText(step, label, size.width))
-    await writeFile(path.join(sdir, rightFile), clockText(at))
-    try {
-      const res = await run(ffmpegBin, captionArgs({ input: raw, output: out, leftFile, rightFile, width: size.width }), { cwd: sdir, timeoutMs: 60_000 })
-      if (res.code === 0 && (await exists(path.join(sdir, out)))) return null
-      if (res.code === 127) return `ffmpeg was not found, so the frame has no caption. ${installHint()}`
-      if (/drawtext/i.test(res.stderr) && /(no such filter|not found|unknown filter)/i.test(res.stderr)) return drawtextHint()
-      return `The caption could not be drawn, so the frame has none: ${stderrTail(res.stderr) || `exit code ${res.code}`}`
-    } finally {
-      await rm(path.join(sdir, leftFile), { force: true })
-      await rm(path.join(sdir, rightFile), { force: true })
-    }
-  }
-
   /**
    * The change signature of a captured PNG: its size (8 bytes) and a SIG_WIDTH x SIG_HEIGHT
    * grey thumbnail from ffmpeg; without ffmpeg, a SHA-256 of the file (exact match only).
@@ -500,56 +521,39 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
 
   /**
    * Turns the captured `tmp` (inside the session folder) into the next numbered frame: reserves
-   * the number, captions it, records it in session.json and remembers its signature.
+   * the number, records the frame in session.json (sorted by capture time) and remembers its
+   * signature. Captions are drawn by `finish`, which knows how long each label stays.
    */
   async function keep(
     sid: string,
     tmp: string,
-    k: { label: string | null; source: Exclude<CaptureSource, 'auto'>; caption: boolean; auto: boolean; sig: Uint8Array | null; page: { url: string; title: string } | null }
+    k: { at: number; label: string | null; source: Exclude<CaptureSource, 'auto'>; auto: boolean; sig: Uint8Array | null; page: { url: string; title: string } | null }
   ): Promise<{ session: Session; frame: Frame; warnings: string[] }> {
     const sdir = sessionDir(sid)
-    const warnings: string[] = []
-    // Reserve the next number: the highest frame recorded or on disk, plus one.
-    const n = await withLock(sdir, async () => {
+    // Reserve the next number and move the capture in, in one step under the lock: the highest
+    // frame recorded or on disk, plus one.
+    const out = await withLock(sdir, async () => {
       const s = await readSession(sid)
       const names = await readdir(sdir).catch(() => [] as string[])
       const nums = [...(s?.frames ?? []).map((f) => f.file), ...names]
-        .map((f) => /^(?:frame|raw)-(\d+)\.png$/.exec(f)?.[1])
+        .map((f) => /^frame-(\d+)\.png$/.exec(f)?.[1])
         .filter((x): x is string => !!x)
         .map(Number)
-      const next = Math.max(0, ...nums) + 1
-      await rename(path.join(sdir, tmp), path.join(sdir, `raw-${String(next).padStart(3, '0')}.png`))
-      return next
+      const name = frameName(Math.max(0, ...nums) + 1)
+      await rename(path.join(sdir, tmp), path.join(sdir, name))
+      return name
     })
-    const raw = `raw-${String(n).padStart(3, '0')}.png`
-    const out = frameName(n)
-    const rawPath = path.join(sdir, raw)
-    try {
-      const at = now()
-      let captioned = false
-      if (k.caption) {
-        const warning = await caption(sdir, raw, out, n, k.label, at)
-        if (warning) warnings.push(warning)
-        else captioned = true
-      }
-      if (captioned) await rm(rawPath, { force: true })
-      else await rename(rawPath, path.join(sdir, out))
-
-      const frame: Frame = { file: out, label: k.label, at, source: k.source, captioned, auto: k.auto }
-      const updated = await updateSession(sid, (s) => {
-        s.frames = [...s.frames.filter((f) => f.file !== out), frame].sort((a, b) => a.file.localeCompare(b.file))
-      })
-      if (!updated) {
-        await rm(path.join(sdir, out), { force: true })
-        throw new ProofError('no_session', 'The session ended while the frame was captured')
-      }
-      if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => {})
-      if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
-      return { session: live(updated), frame, warnings }
-    } catch (err) {
-      await rm(rawPath, { force: true })
-      throw err
+    const frame: Frame = { file: out, label: k.label, at: k.at, source: k.source, auto: k.auto }
+    const updated = await updateSession(sid, (s) => {
+      s.frames = [...s.frames.filter((f) => f.file !== out), frame].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
+    })
+    if (!updated) {
+      await rm(path.join(sdir, out), { force: true })
+      throw new ProofError('no_session', 'The session ended while the frame was captured')
     }
+    if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => {})
+    if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
+    return { session: live(updated), frame, warnings: [] }
   }
 
   const tickName = () => `tick-${randomBytes(4).toString('hex')}.png`
@@ -571,28 +575,50 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     const sid = session.id
     const sdir = sessionDir(sid)
     const tmp = tickName()
+    const at = now()
     try {
       const used = await captureAny(source, path.join(sdir, tmp), file)
       // Remember what this frame looks like, so the recorder does not take it again.
       const sig = session.recorder ? await signature(sdir, tmp) : null
       const page = session.recorder && used === 'browser' ? await currentPage() : null
-      return await keep(sid, tmp, { label, source: used, caption: o.caption !== false, auto: false, sig, page })
+      return await keep(sid, tmp, { at, label, source: used, auto: false, sig, page })
     } finally {
       await rm(path.join(sdir, tmp), { force: true })
     }
   }
 
+  /**
+   * Recorder ticks may overlap: captures run in parallel, but the keep-or-drop decisions run
+   * one at a time in the order the ticks started, so each capture is compared with the frame
+   * kept just before it and frames land in capture order even when a later capture returns
+   * first. `decided` is the tail of that queue.
+   */
+  let decided: Promise<void> = Promise.resolve()
+
   async function autoSnap(o: { source?: CaptureSource } = {}): Promise<AutoSnapResult> {
-    const id = await activeId()
-    const stored = id ? await readSession(id) : null
-    if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
-    const source = o.source ?? stored.recorder?.source ?? 'auto'
-    if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
-    const sdir = sessionDir(id)
-    const tmp = tickName()
+    const at = now()
+    let done!: () => void
+    const mine = new Promise<void>((r) => (done = r))
+    const myTurn = decided
+    decided = myTurn.then(() => mine)
+    let turnTaken = false
+    const takeTurn = async () => {
+      await myTurn
+      turnTaken = true
+    }
+    let tmpPath: string | null = null
     try {
-      const used = await captureAny(source, path.join(sdir, tmp), undefined)
+      const id = await activeId()
+      const stored = id ? await readSession(id) : null
+      if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
+      const source = o.source ?? stored.recorder?.source ?? 'auto'
+      if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
+      const sdir = sessionDir(id)
+      const tmp = tickName()
+      tmpPath = path.join(sdir, tmp)
+      const used = await captureAny(source, tmpPath, undefined)
       const sig = await signature(sdir, tmp)
+      await takeTurn()
       const last = await readFile(lastSigFile(sdir)).catch(() => null)
       if (sig && !changed(last, sig)) return { session: live(stored), frame: null, warnings: [] }
       let label: string | null = null
@@ -604,9 +630,33 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
           label = page.title.replace(/\s+/g, ' ').trim().slice(0, 200) || null
         }
       }
-      return await keep(id, tmp, { label, source: used, caption: true, auto: true, sig, page })
+      return await keep(id, tmp, { at, label, source: used, auto: true, sig, page })
     } finally {
-      await rm(path.join(sdir, tmp), { force: true })
+      if (tmpPath) await rm(tmpPath, { force: true })
+      // A tick that failed early still waits its turn, so the queue keeps its order.
+      if (!turnTaken) await myTurn
+      done()
+    }
+  }
+
+  /** Drains the page's pointer events into session.json. Silent on any failure: no data, no error. */
+  async function pollPointer(sessionId: string): Promise<number> {
+    try {
+      const sentAt = now()
+      const res = await run(orcaBin, pointerEvalArgs(root), { cwd: root, timeoutMs: 5_000 })
+      const gotAt = now()
+      if (res.code !== 0) return 0
+      const events = parsePointerReply(res.stdout, sentAt, gotAt)
+      if (!events?.length) return 0
+      let added = 0
+      await updateSession(sessionId, (s) => {
+        const fresh = thinPointer(events, s.pointer[s.pointer.length - 1] ?? null)
+        added = fresh.length
+        s.pointer = [...s.pointer, ...fresh].sort((a, b) => a.at - b.at)
+      })
+      return added
+    } catch {
+      return 0
     }
   }
 
@@ -635,6 +685,7 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
       branch: s.branch ?? null,
       frameCount: s.frameCount,
       fps: s.fps,
+      durationMs: typeof s.durationMs === 'number' ? s.durationMs : 0,
       width: s.width,
       height: s.height,
       bytes: st.size,
@@ -666,11 +717,34 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     return { id, copy: hasFolder ? path.resolve(root, withExt) : null }
   }
 
-  async function finish(o: FinishOptions = {}): Promise<Proof> {
-    const fps = o.fps ?? 2
-    if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0.1 || fps > 30) {
+  /** Runs `fn` over `items` with at most `limit` at a time, in order of results. */
+  async function pool<T, R>(items: readonly T[], limit: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
+    const out: R[] = new Array(items.length)
+    let next = 0
+    const worker = async () => {
+      while (next < items.length) {
+        const i = next++
+        out[i] = await fn(items[i], i)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+    return out
+  }
+
+  function finishOptions(o: FinishOptions): { fps: number | null; maxHoldMs: number; cursor: boolean; maxWidth: number } {
+    const fps = o.fps ?? null
+    if (fps !== null && (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0.1 || fps > 30)) {
       throw new ProofError('invalid', `fps must be between 0.1 and 30, got ${fps}`)
     }
+    const maxHoldMs = o.maxHoldMs ?? DEFAULT_MAX_HOLD_MS
+    if (typeof maxHoldMs !== 'number' || !Number.isFinite(maxHoldMs) || maxHoldMs < 100) throw new ProofError('invalid', `maxHoldMs must be at least 100, got ${maxHoldMs}`)
+    const maxWidth = o.maxWidth ?? DEFAULT_MAX_WIDTH
+    if (!Number.isInteger(maxWidth) || maxWidth < 64) throw new ProofError('invalid', `maxWidth must be a whole number of pixels, at least 64, got ${maxWidth}`)
+    return { fps, maxHoldMs, cursor: o.cursor !== false, maxWidth }
+  }
+
+  async function finish(o: FinishOptions = {}): Promise<Proof> {
+    const opt = finishOptions(o)
     const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
     const before = await active()
     if (!before) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`, then snap frames.')
@@ -683,37 +757,100 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     if (session.frames.length === 0) throw noFrames()
 
     const sdir = sessionDir(session.id)
-    const frames = [...session.frames].sort((a, b) => a.file.localeCompare(b.file))
-    // The pattern input needs frame-001 … frame-NNN with no gaps; renumber if a frame was lost.
-    for (let i = 0; i < frames.length; i++) {
-      const want = frameName(i + 1)
-      if (frames[i].file !== want) {
-        await rename(path.join(sdir, frames[i].file), path.join(sdir, want))
-        frames[i] = { ...frames[i], file: want }
-      }
-    }
+    const warnings: string[] = []
+    const frames = [...session.frames].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
     const first = pngSize(await readFile(path.join(sdir, frames[0].file)).catch(() => new Uint8Array()))
     if (!first) throw new ProofError('encode_failed', `The first frame (${frames[0].file}) is missing or not a PNG`)
-    const { width, height } = first
-    for (const f of frames.slice(1)) {
-      const size = pngSize(await readFile(path.join(sdir, f.file)).catch(() => new Uint8Array()))
-      if (size && size.width === width && size.height === height) continue
-      const tmp = `norm-${f.file}`
-      const res = await run(ffmpegBin, normalizeArgs({ input: f.file, output: tmp, width, height }), { cwd: sdir, timeoutMs: 60_000 })
-      if (res.code !== 0) throw new ProofError('encode_failed', `ffmpeg could not resize ${f.file}: ${stderrTail(res.stderr) || `exit code ${res.code}`}`)
-      await rename(path.join(sdir, tmp), path.join(sdir, f.file))
+    const size = outputSize(first, opt.maxWidth)
+    const real = opt.fps === null
+
+    // Prepare every frame: one size, scaled to maxWidth, caption bar drawn. Real timing keeps
+    // a label up until the next one; fixed rate numbers its frames as before.
+    const sticky = stickyLabels(frames)
+    let captions = true
+    const prepare = async (f: Frame, i: number): Promise<RunResult> => {
+      const left = captionLeftText(real ? null : i + 1, real ? sticky[i] : f.label, size.width)
+      const base = `cap-${String(i + 1).padStart(3, '0')}`
+      const leftFile = left ? `${base}-left.txt` : null
+      const rightFile = `${base}-right.txt`
+      if (captions) {
+        if (leftFile) await writeFile(path.join(sdir, leftFile), left)
+        await writeFile(path.join(sdir, rightFile), clockText(f.at))
+      }
+      try {
+        const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile } : null })
+        return await run(ffmpegBin, args, { cwd: sdir, timeoutMs: 60_000 })
+      } finally {
+        if (leftFile) await rm(path.join(sdir, leftFile), { force: true })
+        await rm(path.join(sdir, rightFile), { force: true })
+      }
     }
+    const failed = (res: RunResult, i: number) =>
+      new ProofError('encode_failed', `ffmpeg could not prepare ${frames[i].file}: ${stderrTail(res.stderr) || `exit code ${res.code}`}`)
+    // The first frame tells whether this ffmpeg can draw text at all.
+    let r0 = await prepare(frames[0], 0)
+    if (r0.code !== 0 && /drawtext/i.test(r0.stderr) && /(no such filter|not found|unknown filter)/i.test(r0.stderr)) {
+      captions = false
+      warnings.push(drawtextHint())
+      r0 = await prepare(frames[0], 0)
+    }
+    if (r0.code !== 0) throw failed(r0, 0)
+    const rest = await pool(frames.slice(1), 4, (f, i) => prepare(f, i + 1))
+    rest.forEach((r, i) => {
+      if (r.code !== 0) throw failed(r, i + 1)
+    })
 
     const createdAt = now()
     const { id, copy } = await target(o.out, createdAt)
     const palette = 'palette.png'
-    const p1 = await run(ffmpegBin, paletteArgs({ fps, palette }), { cwd: sdir, timeoutMs: 300_000 })
-    if (p1.code !== 0) throw new ProofError('encode_failed', `ffmpeg palette pass failed: ${stderrTail(p1.stderr) || `exit code ${p1.code}`}`)
     const partial = path.join(dir, `.${id}.gif.partial`)
-    const p2 = await run(ffmpegBin, gifArgs({ fps, palette, output: partial }), { cwd: sdir, timeoutMs: 300_000 })
-    if (p2.code !== 0 || !(await exists(partial))) {
+    let durationMs: number
+    let p1: RunResult
+    let p2: () => Promise<RunResult>
+    if (!real) {
+      const fps = opt.fps as number
+      durationMs = Math.round(((frames.length - 1) * 1000) / fps + finalDelayCs(fps) * 10)
+      p1 = await run(ffmpegBin, paletteArgs({ fps, palette }), { cwd: sdir, timeoutMs: 300_000 })
+      p2 = () => run(ffmpegBin, gifArgs({ fps, palette, output: partial }), { cwd: sdir, timeoutMs: 300_000 })
+    } else {
+      const durations = frameDurations(frames, opt.maxHoldMs)
+      const { starts, total } = frameStarts(durations)
+      durationMs = total
+      const ats = frames.map((f) => f.at)
+      const drawCursor =
+        opt.cursor && frames.every((f) => f.source === 'browser') && session.pointer.some((e) => e.kind === 'click' || e.kind === 'input')
+      const plan = drawCursor ? cursorPlan(session.pointer, (t) => eventGifTime(t, ats, durations, starts), { ...size, total }) : null
+      const list = entries(durations, plan ? motionIntervals(plan) : [])
+      await writeFile(path.join(sdir, 'timeline.ffconcat'), concatList(list, (i) => preparedName(i + 1)))
+      const overlays: string[] = []
+      let body: string | null = null
+      if (plan) {
+        const cursor = cursorSprite(cursorHeight(size.width))
+        const rings = ringSprites(size.width)
+        await writeFile(path.join(sdir, 'cursor.png'), cursor.png)
+        overlays.push('cursor.png')
+        for (let k = 0; k < rings.pngs.length; k++) {
+          await writeFile(path.join(sdir, `ring-${k}.png`), rings.pngs[k])
+          overlays.push(`ring-${k}.png`)
+        }
+        body = overlayScript(plan, { cursorTip: cursor.tip, ringCenter: rings.center })
+      }
+      const paletteInput = 1 + overlays.length
+      const scripts = body ? { palette: 'palette.filter', gif: 'gif.filter' } : null
+      if (scripts) {
+        await writeFile(path.join(sdir, scripts.palette), realScript(body, 'palette', paletteInput))
+        await writeFile(path.join(sdir, scripts.gif), realScript(body, 'gif', paletteInput))
+      }
+      const lastCs = list[list.length - 1].duration / 10
+      const input = { list: 'timeline.ffconcat', overlays }
+      p1 = await run(ffmpegBin, realPaletteArgs({ ...input, script: scripts?.palette ?? null, palette }), { cwd: sdir, timeoutMs: 300_000 })
+      p2 = () => run(ffmpegBin, realGifArgs({ ...input, script: scripts?.gif ?? null, palette, output: partial, finalDelayCs: lastCs }), { cwd: sdir, timeoutMs: 300_000 })
+    }
+    if (p1.code !== 0) throw new ProofError('encode_failed', `ffmpeg palette pass failed: ${stderrTail(p1.stderr) || `exit code ${p1.code}`}`)
+    const r2 = await p2()
+    if (r2.code !== 0 || !(await exists(partial))) {
       await rm(partial, { force: true })
-      throw new ProofError('encode_failed', `ffmpeg GIF pass failed: ${stderrTail(p2.stderr) || `exit code ${p2.code}`}`)
+      throw new ProofError('encode_failed', `ffmpeg GIF pass failed: ${stderrTail(r2.stderr) || `exit code ${r2.code}`}`)
     }
     const gif = path.join(dir, `${id}.gif`)
     // An explicit name replaces an older proof of that name.
@@ -729,6 +866,7 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
       copyRel = toPosix(path.relative(root, copy))
       embedPath = copyRel
     }
+    const prepared = pngSize(await readFile(path.join(sdir, preparedName(1))).catch(() => new Uint8Array())) ?? size
     const sidecar: Sidecar = {
       version: 1,
       id,
@@ -738,23 +876,33 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
       worktree: root,
       branch: session.branch,
       frameCount: frames.length,
-      fps,
-      width,
-      height,
+      fps: opt.fps ?? 0,
+      durationMs,
+      width: prepared.width,
+      height: prepared.height,
       labels: frames.map((f) => f.label).filter((l): l is string => !!l),
       sessionId: session.id,
     }
     await writeJsonAtomic(path.join(dir, `${id}.json`), sidecar)
 
-    // Cleanup never takes the GIF or sidecar with it.
+    // Cleanup never takes the GIF or sidecar with it. keepFrames keeps the captured frames.
     try {
       if ((await activeId()) === session.id) await rm(activeFile, { force: true })
       if (!o.keepFrames) await rm(sdir, { recursive: true, force: true })
-      else await rm(path.join(sdir, palette), { force: true })
+      else {
+        for (const name of await readdir(sdir)) {
+          if (!/^frame-\d+\.png$/.test(name) && name !== 'session.json') await rm(path.join(sdir, name), { force: true, recursive: true })
+        }
+      }
     } catch {}
     const proof = await toProof(sidecar)
     if (!proof) throw new ProofError('encode_failed', `The GIF vanished after writing: ${gif}`)
-    return proof
+    if (proof.bytes > GIF_WARN_BYTES) {
+      warnings.push(
+        `The GIF is ${(proof.bytes / 1024 / 1024).toFixed(1)} MB, over GitHub's 10 MB image limit. Finish with a smaller --max-width, a shorter --max-hold, or record less.`
+      )
+    }
+    return warnings.length ? { ...proof, warnings } : proof
   }
 
   async function cancel(): Promise<void> {
@@ -775,5 +923,5 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     await rm(side, { force: true })
   }
 
-  return { root, dir, preflight, start, snap, autoSnap, finish, cancel, active, list, remove }
+  return { root, dir, preflight, start, snap, autoSnap, pollPointer, finish, cancel, active, list, remove }
 }

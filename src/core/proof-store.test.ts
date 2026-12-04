@@ -5,9 +5,9 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, ProofError, proofMarkdown, realRun, resolveRoot } from './proof-store.ts'
-import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, normalizeArgs, paletteArgs, pngSize } from './ffmpeg.ts'
+import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, paletteArgs, pngSize, prepareArgs } from './ffmpeg.ts'
 import type { Proof } from './types.ts'
-import { fakeRun, pngBytes, tempRoot, type FakeOptions } from './test-helpers.ts'
+import { fakeRun, pngBytes, shot, tempRoot, type FakeOptions } from './test-helpers.ts'
 
 const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
 
@@ -73,7 +73,7 @@ test('snap numbers frames frame-001, frame-002 … and records them', async () =
     const r2 = await t.store.snap({ file: a })
     const r3 = await t.store.snap({ source: 'file', file: a, label: '  Third\nstep ' })
     assert.deepEqual([r1, r2, r3].map((r) => r.frame.file), ['frame-001.png', 'frame-002.png', 'frame-003.png'])
-    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, source: 'file', captioned: true, auto: false })
+    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, source: 'file', auto: false })
     assert.equal(r2.frame.label, null)
     const s = await t.store.active()
     assert.equal(s?.frames.length, 3)
@@ -99,21 +99,19 @@ test('snap: no_session, autoStart, invalid options', async () => {
   }
 })
 
-test('snap caption: pads a bar and draws text from files, never the label in the filter', async () => {
-  const t = await setup()
+test('snap stores the capture as it is: no ffmpeg call, captions come at finish', async () => {
+  const t = await setup({ noFfmpeg: true })
   try {
     await t.store.start()
-    const label = "it's 50%: a,b [x] \\ %{pts}"
-    await t.store.snap({ file: await t.png('a.png', 1280, 720), label })
-    const call = t.of('ffmpeg').find((c) => c.args.includes('-vf'))!
-    const vf = call.args[call.args.indexOf('-vf') + 1]
-    assert.ok(!vf.includes('50%') && !vf.includes("it's"), 'label stays out of the filter string')
-    assert.match(vf, /^pad=iw:ih\+54:0:0:color=0x16181d,/)
-    assert.match(vf, /drawtext=textfile=raw-001-left\.txt:fontsize=27:expansion=none:/)
-    assert.match(vf, /drawtext=textfile=raw-001-right\.txt:.*:x=w-tw-22$/)
-    assert.equal(call.cwd, path.join(t.store.dir, (await t.store.active())!.id))
-    assert.deepEqual(call.args.slice(0, 6), ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'raw-001.png'])
-    assert.equal(call.args.at(-1), 'frame-001.png')
+    const r = await t.store.snap({ file: await t.png('a.png'), label: 'x' })
+    assert.deepEqual(r.warnings, [])
+    assert.equal(t.of('ffmpeg').length, 0)
+    const sdir = path.join(t.store.dir, r.session.id)
+    assert.deepEqual((await readdir(sdir)).sort(), ['frame-001.png', 'session.json'])
+    // A non-PNG needs ffmpeg to convert it.
+    const jpg = path.join(t.root, 'b.jpg')
+    await writeFile(jpg, 'not a png')
+    await rejectsWith(t.store.snap({ file: jpg }), 'ffmpeg_missing', /install ffmpeg/)
   } finally {
     await t.cleanup()
   }
@@ -123,41 +121,45 @@ test('caption text: step number, label, local time; sized from the width', () =>
   assert.equal(captionLeftText(2, 'Clicked login', 1280), '02 · Clicked login')
   assert.equal(captionLeftText(7, null, 1280), '07')
   assert.equal(captionLeftText(12, '   ', 1280), '12')
+  assert.equal(captionLeftText(null, 'Sign in', 1280), 'Sign in')
+  assert.equal(captionLeftText(null, null, 1280), '')
   const long = captionLeftText(1, 'x'.repeat(500), 640)
   assert.ok(long.endsWith('…') && long.length < 80, long)
   assert.equal(clockText(T0), '09:05:07')
 })
 
-test('snap: no caption with caption:false; warning and uncaptioned frame when drawtext is missing', async () => {
-  const t = await setup({ noDrawtext: true })
+test('finish caption: fits, pads a bar and draws text from files, never the label in the filter', async () => {
+  const t = await setup()
   try {
-    await t.store.start()
-    const a = await t.png('a.png')
-    const plain = await t.store.snap({ file: a, caption: false })
-    assert.equal(plain.frame.captioned, false)
-    assert.deepEqual(plain.warnings, [])
-    const r = await t.store.snap({ file: a, label: 'x' })
-    assert.equal(r.frame.captioned, false)
-    assert.equal(r.warnings.length, 1)
-    assert.match(r.warnings[0], /drawtext/)
-    const sdir = path.join(t.store.dir, r.session.id)
-    assert.deepEqual((await readdir(sdir)).sort(), ['frame-001.png', 'frame-002.png', 'session.json'])
+    const s = await t.store.start()
+    const label = "it's 50%: a,b [x] \\ %{pts}"
+    await t.store.snap({ file: await t.png('a.png', 1280, 720), label })
+    const before = t.calls.length
+    await t.store.finish({ keepFrames: true })
+    const call = t.calls.slice(before).find((c) => c.args.includes('-vf') && c.args.at(-1) === 'cap-001.png')!
+    const vf = call.args[call.args.indexOf('-vf') + 1]
+    assert.ok(!vf.includes('50%') && !vf.includes("it's"), 'label stays out of the filter string')
+    // 1280 wide is scaled to the default 960: font 20, bar 40, pad 16.
+    assert.match(vf, /^scale=960:540:force_original_aspect_ratio=decrease:flags=lanczos,pad=960:540:.*,setsar=1,pad=iw:ih\+40:0:0:color=0x16181d,/)
+    assert.match(vf, /drawtext=textfile=cap-001-left\.txt:fontsize=20:expansion=none:/)
+    assert.match(vf, /drawtext=textfile=cap-001-right\.txt:.*:x=w-tw-16$/)
+    assert.equal(call.cwd, path.join(t.store.dir, s.id))
+    assert.deepEqual(call.args.slice(0, 6), ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'frame-001.png'])
   } finally {
     await t.cleanup()
   }
 })
 
-test('snap without ffmpeg keeps the frame uncaptioned with an install hint', async () => {
-  const t = await setup({ noFfmpeg: true })
+test('finish without drawtext: one warning, frames without a bar, the GIF still builds', async () => {
+  const t = await setup({ noDrawtext: true })
   try {
     await t.store.start()
-    const r = await t.store.snap({ file: await t.png('a.png') })
-    assert.equal(r.frame.captioned, false)
-    assert.match(r.warnings[0], /ffmpeg was not found.*Install ffmpeg/)
-    // A non-PNG needs ffmpeg to convert it.
-    const jpg = path.join(t.root, 'b.jpg')
-    await writeFile(jpg, 'not a png')
-    await rejectsWith(t.store.snap({ file: jpg }), 'ffmpeg_missing', /Install ffmpeg/)
+    await t.store.snap({ file: await t.png('a.png', 640, 480), label: 'x' })
+    await t.store.snap({ file: await t.png('a.png', 640, 480) })
+    const proof = await t.store.finish()
+    assert.equal(proof.warnings?.length, 1)
+    assert.match(proof.warnings![0], /drawtext/)
+    assert.match(proof.warnings![0], /\nsudo dnf install ffmpeg|\nbrew install|\nwinget install/)
   } finally {
     await t.cleanup()
   }
@@ -169,7 +171,7 @@ test('snap converts a non-PNG file with ffmpeg', async () => {
     await t.store.start()
     const jpg = path.join(t.root, 'b.jpg')
     await writeFile(jpg, 'jpeg bytes')
-    const r = await t.store.snap({ file: jpg, caption: false })
+    const r = await t.store.snap({ file: jpg })
     assert.equal(r.frame.source, 'file')
     const conv = t.of('ffmpeg').find((c) => c.args.includes('-c:v'))!
     assert.equal(conv.args[conv.args.indexOf('-i') + 1], jpg)
@@ -240,7 +242,7 @@ test('finish: error order no_session, no_frames, ffmpeg_missing (with hint), inv
     await t.store.start()
     await rejectsWith(t.store.finish(), 'no_frames')
     await t.store.snap({ file: await t.png('a.png') })
-    await rejectsWith(t.store.finish(), 'ffmpeg_missing', /Install ffmpeg/)
+    await rejectsWith(t.store.finish(), 'ffmpeg_missing', /install ffmpeg/)
     await rejectsWith(t.store.finish({ fps: 0 }), 'invalid')
     await rejectsWith(t.store.finish({ fps: 31 }), 'invalid')
     assert.ok(await t.store.active(), 'session survives a failed finish')
@@ -257,14 +259,22 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
     await t.store.snap({ file: await t.png('b.png', 1280, 720) })
     await t.store.snap({ file: await t.png('c.png', 1280, 720), label: 'Three' })
     const before = t.calls.length
-    const proof = await t.store.finish({ fps: 4 })
-    const ff = t.calls.slice(before).filter((c) => c.cmd === 'ffmpeg')
+    const proof = await t.store.finish({ fps: 4, maxWidth: 1280 })
+    const ff = t.calls.slice(before).filter((c) => c.cmd === 'ffmpeg' && !c.args.at(-1)!.startsWith('cap-'))
+    const prepared = t.calls.slice(before).filter((c) => c.cmd === 'ffmpeg' && c.args.at(-1)!.startsWith('cap-'))
+    assert.deepEqual(prepared.map((c) => [c.args[c.args.indexOf('-i') + 1], c.args.at(-1)]), [
+      ['frame-001.png', 'cap-001.png'],
+      ['frame-002.png', 'cap-002.png'],
+      ['frame-003.png', 'cap-003.png'],
+    ])
+    // Fixed rate keeps the old captions: the frame number, and a label only on its own frame.
+    assert.match(prepared[1].args.join(' '), /cap-002-left\.txt/)
     const sdir = path.join(t.store.dir, s.id)
     assert.deepEqual(ff.map((c) => c.args), [
       ['-version'],
-      ['-hide_banner', '-loglevel', 'error', '-y', '-framerate', '4', '-start_number', '1', '-i', 'frame-%03d.png',
+      ['-hide_banner', '-loglevel', 'error', '-y', '-framerate', '4', '-start_number', '1', '-i', 'cap-%03d.png',
         '-vf', 'palettegen=stats_mode=full:max_colors=256', '-frames:v', '1', '-update', '1', 'palette.png'],
-      ['-hide_banner', '-loglevel', 'error', '-y', '-framerate', '4', '-start_number', '1', '-i', 'frame-%03d.png',
+      ['-hide_banner', '-loglevel', 'error', '-y', '-framerate', '4', '-start_number', '1', '-i', 'cap-%03d.png',
         '-i', 'palette.png', '-filter_complex', '[0:v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle',
         '-loop', '0', '-final_delay', '125', '-f', 'gif', path.join(t.store.dir, '.proof-20261204-090507.gif.partial')],
     ])
@@ -280,6 +290,7 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
       branch: 'main',
       frameCount: 3,
       fps: 4,
+      durationMs: 2 * 250 + 1250,
       width: 1280,
       height: 720, // the fake ffmpeg copies frames; the real bar height is covered by the integration test
       bytes: (await stat(path.join(t.store.dir, 'proof-20261204-090507.gif'))).size,
@@ -300,21 +311,134 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
   }
 })
 
-test('finish: frames of other sizes are normalised to the first frame', async () => {
+test('finish with real timing: frames hold their real time, captions stay, cursor drawn from the pointer', async () => {
+  let clock = T0
+  let picture = 0
+  const scripts: string[] = []
+  const lefts: string[] = []
+  const t = await setup({
+    browserImage: () => shot(picture),
+    page: () => ({ url: 'http://x/login', title: 'Sign in' }),
+    override: async (c) => {
+      if (c.cmd !== 'ffmpeg') return undefined
+      const at = (f: string) => path.join(c.cwd ?? '.', f)
+      if (c.args.includes('-/filter_complex')) scripts.push(await readFile(at(c.args[c.args.indexOf('-/filter_complex') + 1]), 'utf8'))
+      const vf = c.args[c.args.indexOf('-vf') + 1] ?? ''
+      const left = /textfile=(cap-\d+-left\.txt)/.exec(vf)
+      if (left) lefts.push(await readFile(at(left[1]), 'utf8'))
+      return undefined
+    },
+  }, () => clock)
+  try {
+    const s = await t.store.start()
+    await t.store.autoSnap({ source: 'browser' }) // labelled with the page title
+    clock += 250
+    picture = 50
+    await t.store.autoSnap({ source: 'browser' })
+    clock += 5000 // 5 s of nothing: cut to 1.5 s
+    picture = 100
+    await t.store.snap({ source: 'browser', label: 'Clicked' })
+    // The pointer: one click 50 ms before the last frame, in a 1280 px wide page.
+    const file = path.join(t.store.dir, s.id, 'session.json')
+    const session = JSON.parse(await readFile(file, 'utf8'))
+    session.pointer = [{ kind: 'click', x: 400, y: 200, at: T0 + 5200, viewport: { width: 1280, height: 720 } }]
+    await writeFile(file, JSON.stringify(session))
+
+    const before = t.calls.length
+    const proof = await t.store.finish()
+    assert.equal(proof.fps, 0, 'real timing')
+    assert.equal(proof.durationMs, 250 + 1500 + 2000)
+    assert.equal(proof.frameCount, 3)
+    assert.deepEqual(lefts, ['Sign in', 'Sign in', 'Clicked'], 'a label stays until the next one, with no step number')
+
+    const ff = t.calls.slice(before).filter((c) => c.cmd === 'ffmpeg' && c.args.includes('concat'))
+    assert.equal(ff.length, 2, 'palette pass and GIF pass')
+    const inputs = (c: { args: string[] }) => c.args.filter((_, i) => c.args[i - 1] === '-i')
+    assert.deepEqual(inputs(ff[0]), ['timeline.ffconcat', 'cursor.png', ...[0, 1, 2, 3, 4, 5, 6].map((k) => `ring-${k}.png`)])
+    assert.deepEqual(ff[1].args.slice(ff[1].args.indexOf('-/filter_complex'), -1), ['-/filter_complex', 'gif.filter', '-fps_mode', 'vfr', '-loop', '0', '-final_delay', '166', '-f', 'gif'], 'the last entry runs from the ring end (2.09 s) to 3.75 s')
+    // The fake copies the first input to the output, so the GIF holds the concat list.
+    const list = await readFile(proof.path, 'utf8')
+    assert.match(list, /^ffconcat version 1\.0\nfile 'cap-001\.png'\noption framerate 100\nduration 0\.25\n/)
+    const total = [...list.matchAll(/duration (\d+\.\d+)/g)].reduce((a, m) => a + Math.round(Number(m[1]) * 100), 0)
+    assert.equal(total * 10, proof.durationMs)
+    // The click lands on the GIF timeline at 250 + 4950 * 1500 / 5000 ms: 1.74 s, at (300, 150).
+    assert.equal(scripts.length, 2)
+    assert.match(scripts[0], /gte\(t,1\.7395\)\*lt\(t,1\.7895\)\*\d+/)
+    assert.match(scripts[0], /\[r6\]\[1:v\]overlay=x='\d+\+-?\d+\*\(gte\(t,1\.7395\)/)
+    assert.ok(scripts[0].endsWith('[v]palettegen=stats_mode=full:max_colors=256\n'))
+    assert.match(scripts[1], /\[v\]\[9:v\]paletteuse=/)
+    assert.deepEqual((await readdir(path.join(t.store.dir))).filter((n) => n.startsWith('20')), [], 'session gone after finish')
+
+    // --no-cursor: same timing, no overlay inputs.
+    await t.store.start()
+    await t.store.autoSnap({ source: 'browser' })
+    const sid = (await t.store.active())!.id
+    const f2 = path.join(t.store.dir, sid, 'session.json')
+    const s2 = JSON.parse(await readFile(f2, 'utf8'))
+    s2.pointer = session.pointer
+    await writeFile(f2, JSON.stringify(s2))
+    const mark = t.calls.length
+    const p2 = await t.store.finish({ cursor: false })
+    assert.equal(p2.durationMs, 2000)
+    const plain = t.calls.slice(mark).filter((c) => c.args.includes('concat'))
+    assert.deepEqual(plain.map(inputs), [['timeline.ffconcat'], ['timeline.ffconcat', 'palette.png']])
+    assert.ok(plain[1].args.includes('[0:v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle'))
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('finish: no cursor for window frames, and a warning over 10 MB', async () => {
+  const t = await setup({
+    windowImage: () => shot(0),
+    browser: { error: 'browser_no_tab' },
+    override: async (c) => {
+      if (c.cmd === 'ffmpeg' && c.args.includes('gif')) {
+        await writeFile(path.resolve(c.cwd ?? '.', c.args.at(-1)!), Buffer.alloc(11 * 1024 * 1024))
+        return { code: 0, stdout: '', stderr: '' }
+      }
+      return undefined
+    },
+  })
+  try {
+    const s = await t.store.start()
+    await t.store.autoSnap()
+    const file = path.join(t.store.dir, s.id, 'session.json')
+    const session = JSON.parse(await readFile(file, 'utf8'))
+    session.pointer = [{ kind: 'click', x: 1, y: 1, at: T0, viewport: { width: 100, height: 100 } }]
+    await writeFile(file, JSON.stringify(session))
+    const before = t.calls.length
+    const proof = await t.store.finish()
+    assert.ok(!t.calls.slice(before).some((c) => c.args.includes('cursor.png')), 'pointer positions only fit browser pictures')
+    assert.equal(proof.warnings?.length, 1)
+    assert.match(proof.warnings![0], /11\.0 MB|over 10 MB/)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('finish: frames of other sizes are fitted to the first frame, all scaled to maxWidth', async () => {
   const t = await setup()
   try {
     await t.store.start()
-    await t.store.snap({ file: await t.png('a.png', 800, 600), caption: false })
-    await t.store.snap({ file: await t.png('b.png', 400, 900), caption: false })
-    await t.store.snap({ file: await t.png('c.png', 800, 600), caption: false })
+    await t.store.snap({ file: await t.png('a.png', 1600, 1000) })
+    await t.store.snap({ file: await t.png('b.png', 400, 900) })
     const before = t.calls.length
-    const proof = await t.store.finish()
-    const norm = t.calls.slice(before).filter((c) => c.args.includes('-vf') && c.args.some((a) => a.startsWith('scale=')))
-    assert.equal(norm.length, 1)
-    assert.deepEqual(norm[0].args, normalizeArgs({ input: 'frame-002.png', output: 'norm-frame-002.png', width: 800, height: 600 }))
-    assert.match(norm[0].args[norm[0].args.indexOf('-vf') + 1], /^scale=800:600:force_original_aspect_ratio=decrease:flags=lanczos,pad=800:600:/)
-    assert.equal(proof.width, 800)
-    assert.equal(proof.height, 600)
+    await t.store.finish({ maxWidth: 800 })
+    const prep = t.calls.slice(before).filter((c) => c.args.at(-1)!.startsWith('cap-'))
+    assert.equal(prep.length, 2)
+    const vf = prep[1].args[prep[1].args.indexOf('-vf') + 1]
+    assert.match(vf, /^scale=800:500:force_original_aspect_ratio=decrease:flags=lanczos,pad=800:500:\(ow-iw\)\/2:\(oh-ih\)\/2:color=0x16181d,setsar=1,/)
+    assert.deepEqual(
+      prepareArgs({ input: 'a.png', output: 'b.png', width: 10, height: 8, caption: null }),
+      ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'a.png', '-vf', 'scale=10:8:force_original_aspect_ratio=decrease:flags=lanczos,pad=10:8:(ow-iw)/2:(oh-ih)/2:color=0x16181d,setsar=1', '-frames:v', '1', '-update', '1', 'b.png']
+    )
+    await t.store.start()
+    await t.store.snap({ file: await t.png('a.png', 640, 480) })
+    const small = t.calls.length
+    await t.store.finish()
+    assert.match(t.calls.slice(small).find((c) => c.args.at(-1) === 'cap-001.png')!.args.join(' '), /scale=640:480:/, 'narrower than maxWidth: not scaled up')
+    await assert.rejects(t.store.finish({ maxWidth: 10 }), (e: ProofError) => e.code === 'invalid')
   } finally {
     await t.cleanup()
   }
@@ -462,10 +586,14 @@ test('preflight: ffmpeg version, drawtext, orca; hint when ffmpeg is missing', a
   }
 })
 
-test('install hints per platform', () => {
-  assert.match(installHint('linux'), /sudo dnf install ffmpeg.*sudo apt install ffmpeg/)
-  assert.match(installHint('darwin'), /brew install ffmpeg/)
-  assert.match(installHint('win32'), /winget install ffmpeg/)
+test('install hints per platform: one command per line', () => {
+  assert.deepEqual(installHint('linux').split('\n').map((l) => l.split('#')[0].trim()), [
+    'sudo dnf install ffmpeg',
+    'sudo apt install ffmpeg',
+    'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg',
+  ])
+  assert.equal(installHint('darwin').split('\n')[0], 'brew install ffmpeg')
+  assert.equal(installHint('win32').split('\n')[0], 'winget install ffmpeg')
 })
 
 test('ffmpeg builders: hold the last frame, palette pass shape', () => {
@@ -530,12 +658,11 @@ test('integration: three lavfi frames become a captioned GIF', { skip: !realFfmp
     })
     const store = createProofStore({ root, run: realRun, ffmpegBin: 'ffmpeg', orcaBin: 'orca-not-needed', gitBin: 'git' })
     const s = await store.start()
-    const warnings: string[] = []
-    for (const [i, f] of files.entries()) warnings.push(...(await store.snap({ file: f, label: `Step ${i + 1}` })).warnings)
+    for (const [i, f] of files.entries()) await store.snap({ file: f, label: `Step ${i + 1}` })
     const proof = await store.finish({ fps: 2 })
     const drawtext = (await store.preflight()).ffmpeg.drawtext
     const bar = drawtext ? 24 : 0
-    assert.equal(warnings.length, drawtext ? 0 : 3)
+    assert.equal(proof.warnings?.length ?? 0, drawtext ? 0 : 1)
     assert.equal(proof.width, 320)
     assert.equal(proof.height, 240 + bar)
     const probe = execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_frames,width,height', '-of', 'json', proof.path], { encoding: 'utf8' })

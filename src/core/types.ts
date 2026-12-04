@@ -25,8 +25,6 @@ export type Frame = {
   /** Capture time, ms since epoch. */
   at: number
   source: Exclude<CaptureSource, 'auto'>
-  /** Whether the caption bar was drawn on the PNG. */
-  captioned: boolean
   /** True when the recorder took the frame on its own; false for an explicit snap. */
   auto: boolean
 }
@@ -91,6 +89,11 @@ export type Proof = {
   fps: number
   /** How long the GIF plays, in ms. */
   durationMs: number
+  /**
+   * Only on the proof `finish` returns: what the user should know, e.g. captions skipped for
+   * lack of drawtext, or a GIF over 10 MB (GitHub's image limit).
+   */
+  warnings?: string[]
   width: number
   height: number
   bytes: number
@@ -143,8 +146,6 @@ export type SnapOptions = {
   source?: CaptureSource
   /** Image to copy for `source: 'file'`; giving it implies that source. */
   file?: string
-  /** Draw the caption bar. Default true; skipped with a warning when drawtext is missing. */
-  caption?: boolean
   /** Start a session when none is recording instead of failing with `no_session`. */
   autoStart?: boolean
 }

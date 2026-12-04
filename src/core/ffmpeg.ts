@@ -7,9 +7,6 @@ export const BAR_COLOR = '0x16181d'
 export const TEXT_COLOR = '0xf2f4f8'
 export const MUTED_COLOR = '0xa4abb8'
 
-/** The image-sequence pattern frames are stored under, relative to the session folder. */
-export const FRAME_PATTERN = 'frame-%03d.png'
-
 export function frameName(n: number): string {
   return `frame-${String(n).padStart(3, '0')}.png`
 }
@@ -31,48 +28,26 @@ export function captionLayout(width: number): { fontSize: number; bar: number; p
   return { fontSize, bar: Math.round(fontSize * 2), pad: Math.round(fontSize * 0.8) }
 }
 
-/** `02 · Clicked login`, cut with an ellipsis so it never runs into the time on the right. */
-export function captionLeftText(step: number, label: string | null, width: number): string {
-  const num = String(step).padStart(2, '0')
+/**
+ * `02 · Clicked login`, cut with an ellipsis so it never runs into the time on the right.
+ * `step` null (real timing, where frames are not steps): the label alone, or nothing.
+ */
+export function captionLeftText(step: number | null, label: string | null, width: number): string {
+  const num = step === null ? '' : String(step).padStart(2, '0')
   const clean = (label ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (!clean) return num
   const { fontSize, pad } = captionLayout(width)
   // Room left of the time ("HH:MM:SS" is ~8 chars), at a conservative 0.6em per character.
   const timeWidth = 8 * fontSize * 0.6
-  const maxChars = Math.max(4, Math.floor((width - 3 * pad - timeWidth) / (fontSize * 0.6)) - num.length - 3)
+  const maxChars = Math.max(4, Math.floor((width - 3 * pad - timeWidth) / (fontSize * 0.6)) - (num ? num.length + 3 : 0))
   const chars = Array.from(clean)
   const text = chars.length > maxChars ? chars.slice(0, maxChars - 1).join('').trimEnd() + '…' : clean
-  return `${num} · ${text}`
+  return num ? `${num} · ${text}` : text
 }
 
 export function clockText(at: number): string {
   const d = new Date(at)
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':')
-}
-
-/**
- * Pads a bar below the screenshot (the page is never covered) and draws the step text on the
- * left and the time on the right. Text comes from files (`textfile=`, `expansion=none`), so a
- * label is never parsed as filter syntax.
- */
-export function captionArgs(o: {
-  input: string
-  output: string
-  leftFile: string
-  rightFile: string
-  width: number
-}): string[] {
-  const { fontSize, bar, pad } = captionLayout(o.width)
-  // y_align=font places every line on the same font box, so the baseline does not jump with
-  // the glyphs a label happens to contain.
-  const y = `h-${bar}+(${bar}-lh)/2`
-  const common = `fontsize=${fontSize}:expansion=none:y_align=font:y=${y}`
-  const filter = [
-    `pad=iw:ih+${bar}:0:0:color=${BAR_COLOR}`,
-    `drawtext=textfile=${o.leftFile}:${common}:fontcolor=${TEXT_COLOR}:x=${pad}`,
-    `drawtext=textfile=${o.rightFile}:${common}:fontcolor=${MUTED_COLOR}:x=w-tw-${pad}`,
-  ].join(',')
-  return ['-hide_banner', '-loglevel', 'error', '-y', '-i', o.input, '-vf', filter, '-frames:v', '1', '-update', '1', o.output]
 }
 
 /** Converts any image ffmpeg reads into a PNG. */
@@ -81,24 +56,51 @@ export function toPngArgs(input: string, output: string): string[] {
 }
 
 /**
- * Fits a frame inside the first frame's size (lanczos), centred on the bar colour. Run once per
- * odd-sized frame before encoding: a filter graph that meets a size change mid-stream either
- * fails (paletteuse) or leaves stale pixels from the previous frame.
+ * Prepares one frame for the GIF: fits it into the output picture size (lanczos, centred on the
+ * bar colour, so every frame has one size), then, with `caption`, pads the caption bar below
+ * and draws the text from files. One bar height for the whole GIF: the picture never jumps.
  */
-export function normalizeArgs(o: { input: string; output: string; width: number; height: number }): string[] {
+export function prepareArgs(o: {
+  input: string
+  output: string
+  width: number
+  height: number
+  caption: { leftFile: string | null; rightFile: string } | null
+}): string[] {
   const { width: w, height: h } = o
-  const filter = `scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=${BAR_COLOR},setsar=1`
-  return ['-hide_banner', '-loglevel', 'error', '-y', '-i', o.input, '-vf', filter, '-frames:v', '1', '-update', '1', o.output]
+  const fit = `scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=${BAR_COLOR},setsar=1`
+  const parts = [fit]
+  if (o.caption) {
+    const { fontSize, bar, pad } = captionLayout(w)
+    const y = `h-${bar}+(${bar}-lh)/2`
+    const common = `fontsize=${fontSize}:expansion=none:y_align=font:y=${y}`
+    parts.push(`pad=iw:ih+${bar}:0:0:color=${BAR_COLOR}`)
+    if (o.caption.leftFile) parts.push(`drawtext=textfile=${o.caption.leftFile}:${common}:fontcolor=${TEXT_COLOR}:x=${pad}`)
+    parts.push(`drawtext=textfile=${o.caption.rightFile}:${common}:fontcolor=${MUTED_COLOR}:x=w-tw-${pad}`)
+  }
+  return ['-hide_banner', '-loglevel', 'error', '-y', '-i', o.input, '-vf', parts.join(','), '-frames:v', '1', '-update', '1', o.output]
+}
+
+/** Picture size of the GIF: the first frame's, scaled down to `maxWidth` when wider. */
+export function outputSize(first: { width: number; height: number }, maxWidth: number): { width: number; height: number } {
+  if (first.width <= maxWidth) return first
+  return { width: maxWidth, height: Math.max(1, Math.round((first.height * maxWidth) / first.width)) }
+}
+
+/** The prepared (captioned) frames, in GIF order: cap-001.png … */
+export const PREPARED_PATTERN = 'cap-%03d.png'
+export function preparedName(n: number): string {
+  return `cap-${String(n).padStart(3, '0')}.png`
 }
 
 function inputArgs(fps: number): string[] {
-  return ['-framerate', String(fps), '-start_number', '1', '-i', FRAME_PATTERN]
+  return ['-framerate', String(fps), '-start_number', '1', '-i', PREPARED_PATTERN]
 }
 
 /**
- * Pass 1: one palette for the whole GIF. `stats_mode=full` weighs every pixel of every frame,
- * which keeps the few colours UI text and borders use instead of spending the palette on one
- * frame's gradients.
+ * Fixed rate, pass 1: one palette for the whole GIF. `stats_mode=full` weighs every pixel of
+ * every frame, which keeps the few colours UI text and borders use instead of spending the
+ * palette on one frame's gradients.
  */
 export function paletteArgs(o: { fps: number; palette: string }): string[] {
   return [
@@ -114,9 +116,11 @@ export function finalDelayCs(fps: number): number {
   return Math.min(65535, Math.round(100 * (1 / fps + Math.max(1, 1 / fps))))
 }
 
+const PALETTEUSE = 'paletteuse=dither=sierra2_4a:diff_mode=rectangle'
+
 /**
- * Pass 2: maps frames onto the palette. `sierra2_4a` error diffusion avoids banding in
- * gradients and photos while staying finer than bayer's cross-hatch on text;
+ * Fixed rate, pass 2: maps frames onto the palette. `sierra2_4a` error diffusion avoids banding
+ * in gradients and photos while staying finer than bayer's cross-hatch on text;
  * `diff_mode=rectangle` re-dithers only the changed region, so static UI stays pixel-identical
  * between frames (no shimmer, smaller file).
  */
@@ -125,21 +129,66 @@ export function gifArgs(o: { fps: number; palette: string; output: string }): st
     '-hide_banner', '-loglevel', 'error', '-y',
     ...inputArgs(o.fps),
     '-i', o.palette,
-    '-filter_complex', '[0:v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle',
+    '-filter_complex', `[0:v][1:v]${PALETTEUSE}`,
     '-loop', '0', '-final_delay', String(finalDelayCs(o.fps)),
     '-f', 'gif', o.output,
   ]
 }
 
+/**
+ * Real timing. Input 0 is the ffconcat list (`list`) that holds each picture's duration; with
+ * a cursor, `overlays` names the extra sprite inputs and `script` the filter script file that
+ * draws them and ends in `[v]` (ffmpeg reads it with `-/filter_complex`, so no expression is
+ * ever on the command line).
+ */
+type RealInput = { list: string; overlays: string[]; script: string | null }
+
+function realInputs(o: RealInput): string[] {
+  return ['-f', 'concat', '-safe', '0', '-i', o.list, ...o.overlays.flatMap((f) => ['-i', f])]
+}
+
+/** The script for a pass: the overlay body plus this pass's tail. */
+export function realScript(body: string | null, tail: 'palette' | 'gif', paletteInput: number): string {
+  const head = body ?? '[0:v]null[v]'
+  const end = tail === 'palette' ? '[v]palettegen=stats_mode=full:max_colors=256' : `[v][${paletteInput}:v]${PALETTEUSE}`
+  return `${head.trimEnd().replace(/;?$/, ';')}\n${end}\n`
+}
+
+export function realPaletteArgs(o: RealInput & { palette: string }): string[] {
+  return [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    ...realInputs(o),
+    ...(o.script ? ['-/filter_complex', o.script] : ['-vf', 'palettegen=stats_mode=full:max_colors=256']),
+    '-frames:v', '1', '-update', '1', o.palette,
+  ]
+}
+
+/** `-fps_mode vfr` keeps each picture's own duration; the last one's comes from `-final_delay`. */
+export function realGifArgs(o: RealInput & { palette: string; output: string; finalDelayCs: number }): string[] {
+  const p = 1 + o.overlays.length
+  return [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    ...realInputs(o),
+    '-i', o.palette,
+    ...(o.script ? ['-/filter_complex', o.script] : ['-filter_complex', `[0:v][${p}:v]${PALETTEUSE}`]),
+    '-fps_mode', 'vfr', '-loop', '0', '-final_delay', String(Math.max(1, Math.min(65535, Math.round(o.finalDelayCs)))),
+    '-f', 'gif', o.output,
+  ]
+}
+
+/** Install commands for this platform, one per line, ready to paste into a terminal. */
 export function installHint(platform: string = process.platform): string {
-  const env = 'or point ORCA_GIF_PROOF_FFMPEG at an ffmpeg binary'
-  if (platform === 'darwin') return `Install ffmpeg: brew install ffmpeg (${env}).`
-  if (platform === 'win32') return `Install ffmpeg: winget install ffmpeg (${env}).`
-  return `Install ffmpeg: sudo dnf install ffmpeg (Fedora) or sudo apt install ffmpeg (Debian, Ubuntu) (${env}).`
+  if (platform === 'darwin') return ['brew install ffmpeg', 'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg   # only for a build outside PATH'].join('\n')
+  if (platform === 'win32') return ['winget install ffmpeg', 'set ORCA_GIF_PROOF_FFMPEG=C:\\path\\to\\ffmpeg.exe   # only for a build outside PATH'].join('\n')
+  return [
+    'sudo dnf install ffmpeg   # Fedora',
+    'sudo apt install ffmpeg   # Debian, Ubuntu',
+    'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg   # only for a build outside PATH',
+  ].join('\n')
 }
 
 export function drawtextHint(platform: string = process.platform): string {
-  return `This ffmpeg has no drawtext filter (built without libfreetype), so frames get no caption. ${installHint(platform).replace('Install ffmpeg', 'Install a full ffmpeg build')}`
+  return `This ffmpeg has no drawtext filter (built without libfreetype), so the GIF has no captions. Install a full build:\n${installHint(platform)}`
 }
 
 /** The last meaningful stderr lines, for error messages. */

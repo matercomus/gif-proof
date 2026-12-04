@@ -6,7 +6,17 @@ import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { CaptureSource, Proof, ProofStoreOptions, Run, Session } from './core/types.ts'
-import { createProofStore, ProofError, proofMarkdown, realRun, resolveRoot } from './core/proof-store.ts'
+import {
+  createProofStore,
+  DEFAULT_INTERVAL_MS,
+  DEFAULT_MAX_FRAMES,
+  DEFAULT_MAX_SECONDS,
+  ProofError,
+  proofMarkdown,
+  realRun,
+  resolveRoot,
+} from './core/proof-store.ts'
+import { clockText } from './core/ffmpeg.ts'
 import { recordLoop, type RecordExit, type RecordLoopOptions } from './core/recorder.ts'
 
 export type CliIo = {
@@ -19,19 +29,20 @@ export type CliIo = {
   /** Recorder seams for tests: how to spawn, probe and stop it. */
   storeOptions?: Pick<ProofStoreOptions, 'spawnRecorder' | 'isAlive' | 'stopProcess'>
   /** Seams for the hidden `record` command's loop. */
-  recordOptions?: Pick<RecordLoopOptions, 'sleep' | 'signal' | 'tick' | 'now'>
+  recordOptions?: Pick<RecordLoopOptions, 'sleep' | 'signal' | 'tick' | 'now' | 'pointer' | 'overlap'>
 }
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const USAGE = `orca-gif-proof: record a GIF proof of your work, as captioned frames.
+const USAGE = `orca-gif-proof: record a GIF proof of your work, a short captioned clip.
 
 Usage:
   orca-gif-proof start   [--manual] [--interval <seconds>] [--source auto|browser|window]
                          [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
   orca-gif-proof snap    [--label "<text>"] [--source auto|browser|window|file] [--file <image>]
-                         [--no-caption] [--worktree <sel>] [--json]
-  orca-gif-proof finish  [--fps <n>] [--out <name.gif>] [--keep-frames] [--worktree <sel>] [--json]
+                         [--worktree <sel>] [--json]
+  orca-gif-proof finish  [--max-hold <seconds>] [--no-cursor] [--max-width <px>] [--fps <n>]
+                         [--out <name.gif>] [--keep-frames] [--worktree <sel>] [--json]
   orca-gif-proof status  [--json]      the recording session and its frames
   orca-gif-proof list    [--json]      finished proofs, newest first
   orca-gif-proof remove <id>
@@ -42,10 +53,16 @@ Usage:
 
 Typical run: start, do your work, finish, and paste the Markdown line finish prints into
 your summary. start launches a background recorder that captures the Orca browser tab (or
-the Orca window) every second and keeps a frame only when the picture visibly changed.
-snap --label "<text>" adds a labelled frame at a moment that matters. start --manual records
-frames only on snap. The recorder stops by itself after --max-frames (120) or --max-seconds
-(600), and when the session is finished or cancelled.
+the Orca window) every --interval (0.25 s) and keeps a frame only when the picture visibly
+changed; in the browser it also follows the pointer. snap --label "<text>" adds a labelled
+frame at a moment that matters. start --manual records frames only on snap. The recorder
+stops by itself after --max-frames (600) or --max-seconds (600), and when the session is
+finished or cancelled.
+
+finish plays frames in real time: each shows as long as it was on screen, at most
+--max-hold (1.5 s) so waiting is cut; a label stays up until the next one; a cursor glides
+to each click and field, with a ring on clicks (--no-cursor leaves it out). The GIF is at
+most --max-width (960) px wide. --fps <n> instead shows every frame equally long, no cursor.
 
 --worktree takes an Orca selector (active, current, path:<dir>, branch:<name>); without it the
 proof goes to the git worktree of the current directory. Proofs live in .orca/gif-proofs/.
@@ -56,8 +73,8 @@ const COMMON = { flags: ['json'], values: ['worktree'] }
 const SPECS: Record<string, Spec> = {
   start: { flags: ['force', 'manual'], values: ['interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
   record: { flags: [], values: ['session', 'root'], positional: 0 },
-  snap: { flags: ['no-caption'], values: ['label', 'source', 'file'], positional: 0 },
-  finish: { flags: ['keep-frames'], values: ['fps', 'out'], positional: 0 },
+  snap: { flags: [], values: ['label', 'source', 'file'], positional: 0 },
+  finish: { flags: ['keep-frames', 'no-cursor'], values: ['fps', 'out', 'max-hold', 'max-width'], positional: 0 },
   status: { flags: [], values: [], positional: 0 },
   list: { flags: [], values: [], positional: 0 },
   remove: { flags: [], values: [], positional: 1 },
@@ -124,7 +141,11 @@ function defaultIo(): CliIo {
 
 function frameLine(f: Session['frames'][number], i: number): string {
   const n = String(i + 1).padStart(2, '0')
-  return `  ${n}  ${f.label ?? '(no label)'}  [${f.auto ? 'auto, ' : ''}${f.source}${f.captioned ? '' : ', no caption'}]`
+  return `  ${n}  ${clockText(f.at)}  ${f.label ?? '(no label)'}  [${f.auto ? 'auto, ' : 'snap, '}${f.source}]`
+}
+
+function secs(ms: number): string {
+  return `${(ms / 1000).toFixed(1)} s`
 }
 
 function kb(bytes: number): string {
@@ -133,7 +154,7 @@ function kb(bytes: number): string {
 
 function proofLine(p: Proof): string {
   const when = new Date(p.createdAt).toLocaleString()
-  return `${p.id}  ${p.frameCount} frames  ${p.width}x${p.height}  ${kb(p.bytes)}  ${when}\n  ${p.embedPath}`
+  return `${p.id}  ${p.frameCount} frame${p.frameCount === 1 ? '' : 's'}  ${secs(p.durationMs)}  ${p.width}x${p.height}  ${kb(p.bytes)}  ${when}\n  ${p.embedPath}`
 }
 
 export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<number> {
@@ -200,7 +221,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const manual = a.flags.has('manual')
         const source = a.values.get('source')
         if (source && !['auto', 'browser', 'window'].includes(source)) throw new UsageError(`--source must be auto, browser or window, got ${source}`)
-        const interval = num('interval', 0.25)
+        const interval = num('interval', 0.1)
         const maxFrames = num('max-frames', 1, true)
         const maxSeconds = num('max-seconds', 1)
         if (manual && (source || interval !== undefined || maxFrames !== undefined || maxSeconds !== undefined)) {
@@ -224,7 +245,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const every = `every ${r.intervalMs / 1000} s from ${r.source === 'auto' ? 'the Orca browser tab, else the Orca window' : `the ${r.source}`}`
         return ok(
           s,
-          `Recording ${s.id} in ${root}: capturing ${every}, keeping a frame whenever the picture changes.\n` +
+          `Recording ${s.id} in ${root}: capturing ${every}, keeping a frame whenever the picture changes${r.source === 'window' ? '' : ' and following the pointer in the browser'}.\n` +
             `Just do your work. At a key moment, orca-gif-proof snap --label "<what it shows>" adds a labelled frame.\n` +
             `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
         )
@@ -239,7 +260,6 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           label: a.values.get('label'),
           source: source as CaptureSource | undefined,
           file: file ? path.resolve(io.cwd, file) : undefined,
-          caption: !a.flags.has('no-caption'),
         })
         const n = r.session.frames.length
         if (!json) for (const w of r.warnings) err(`warning: ${w}`)
@@ -252,13 +272,26 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const fpsText = a.values.get('fps')
         const fps = fpsText === undefined ? undefined : Number(fpsText)
         if (fpsText !== undefined && (!Number.isFinite(fps) || fpsText.trim() === '')) throw new UsageError(`--fps must be a number, got ${fpsText}`)
+        const maxHold = num('max-hold', 0.1)
+        const maxWidth = num('max-width', 64, true)
+        const cursor = !a.flags.has('no-cursor')
+        if (fps !== undefined && (maxHold !== undefined || !cursor)) throw new UsageError('--fps shows every frame equally long: --max-hold and --no-cursor do not apply')
         let outName = a.values.get('out')
         // A folder part is read from the current directory, as a shell user expects.
         if (outName && /[\\/]/.test(outName)) outName = path.resolve(io.cwd, outName)
-        const p = await store.finish({ fps, out: outName, keepFrames: a.flags.has('keep-frames') })
+        const p = await store.finish({
+          fps,
+          maxHoldMs: maxHold === undefined ? undefined : Math.round(maxHold * 1000),
+          cursor,
+          maxWidth,
+          out: outName,
+          keepFrames: a.flags.has('keep-frames'),
+        })
         const md = proofMarkdown(p)
+        if (!json) for (const w of p.warnings ?? []) err(`warning: ${w}`)
         if (json) return ok({ ...p, markdown: md }, '')
-        return ok(p, `GIF proof: ${p.path}\n${p.frameCount} frames, ${p.width}x${p.height}, ${kb(p.bytes)}.\nPaste into your summary:\n\n${md}`)
+        const timing = p.fps ? `${p.fps} fps` : 'real timing'
+        return ok(p, `GIF proof: ${p.path}\n${p.frameCount} frame${p.frameCount === 1 ? '' : 's'}, ${secs(p.durationMs)} (${timing}), ${p.width}x${p.height}, ${kb(p.bytes)}.\nPaste into your summary:\n\n${md}`)
       }
       case 'status': {
         const s = await store.active()
@@ -267,11 +300,13 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const rec = s.recorder
           ? `Recorder running (pid ${s.recorder.pid}, every ${s.recorder.intervalMs / 1000} s, ${s.recorder.source}).`
           : s.recorderStopped
-            ? `Recorder stopped: ${s.recorderStopped.reason}.`
+            ? `Recorder stopped: ${s.recorderStopped.reason}`
             : 'No recorder: frames only on snap.'
+        const clicks = s.pointer.filter((e) => e.kind === 'click' || e.kind === 'input').length
+        const ptr = s.pointer.length ? ` Pointer: ${clicks} click${clicks === 1 ? '' : 's'} or field${clicks === 1 ? '' : 's'} seen.` : ''
         return ok(
           s,
-          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
+          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}${ptr}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
         )
       }
       case 'record': {
@@ -280,7 +315,12 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const stored = JSON.parse(await readFile(path.join(store.dir, sessionId, 'session.json'), 'utf8').catch(() => 'null')) as Session | null
         if (!stored) return fail('no_session', `No session ${sessionId}`, undefined, 1)
         const r = stored.recorder
-        const settings = { intervalMs: r?.intervalMs ?? 1000, source: r?.source ?? 'auto', maxFrames: r?.maxFrames ?? 120, maxSeconds: r?.maxSeconds ?? 600 }
+        const settings = {
+          intervalMs: r?.intervalMs ?? DEFAULT_INTERVAL_MS,
+          source: r?.source ?? 'auto',
+          maxFrames: r?.maxFrames ?? DEFAULT_MAX_FRAMES,
+          maxSeconds: r?.maxSeconds ?? DEFAULT_MAX_SECONDS,
+        }
         const ctrl = new AbortController()
         const stop = () => ctrl.abort()
         const own = !io.recordOptions?.signal

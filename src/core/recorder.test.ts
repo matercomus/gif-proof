@@ -4,11 +4,13 @@ import { existsSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, defaultIsAlive, defaultStopProcess, ProofError } from './proof-store.ts'
-import { recordLoop, type RecordSettings } from './recorder.ts'
+import { POINTER_EVERY_MS, recordLoop, stopReason, type RecordSettings } from './recorder.ts'
 import { CELL_DELTA, MIN_CELLS, changedCells, signatureArgs, visiblyChanged } from './ffmpeg.ts'
 import type { AutoSnapResult, Session } from './types.ts'
 import { fakeRun, shot, tempRoot, type FakeOptions } from './test-helpers.ts'
 import { spawn } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { pointerEvalArgs } from './pointer.ts'
 
 const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
 
@@ -74,8 +76,8 @@ test('start auto spawns the recorder and stores its pid; a dead pid reads as rec
     assert.equal((await t.store.active())?.recorder, null)
     // Defaults, and validation.
     const d = await t.store.start({ auto: true, force: true })
-    assert.deepEqual({ ...d.recorder, pid: 0 }, { pid: 0, startedAt: T0, intervalMs: 1000, source: 'auto', maxFrames: 120, maxSeconds: 600 })
-    await assert.rejects(t.store.start({ auto: true, force: true, intervalMs: 100 }), (e: ProofError) => e.code === 'invalid')
+    assert.deepEqual({ ...d.recorder, pid: 0 }, { pid: 0, startedAt: T0, intervalMs: 250, source: 'auto', maxFrames: 600, maxSeconds: 600 })
+    await assert.rejects(t.store.start({ auto: true, force: true, intervalMs: 90 }), (e: ProofError) => e.code === 'invalid')
     assert.equal((await t.store.start({ force: true })).recorder, null, 'manual start spawns nothing')
   } finally {
     await t.cleanup()
@@ -91,7 +93,6 @@ test('autoSnap keeps the first frame, drops an unchanged one, keeps a changed on
     assert.equal(r1.frame?.file, 'frame-001.png')
     assert.equal(r1.frame?.auto, true)
     assert.equal(r1.frame?.source, 'browser')
-    assert.equal(r1.frame?.captioned, true)
     next = shot(MIN_CELLS - 1) // a caret blink
     const r2 = await t.store.autoSnap()
     assert.equal(r2.frame, null)
@@ -163,9 +164,7 @@ test('autoSnap without ffmpeg compares file bytes', async () => {
   const t = await setup({ noFfmpeg: true, browserImage: () => next, page: () => null })
   try {
     await t.store.start()
-    const r1 = await t.store.autoSnap()
-    assert.equal(r1.frame?.captioned, false)
-    assert.ok(r1.warnings.length > 0)
+    await t.store.autoSnap()
     assert.equal((await t.store.autoSnap()).frame, null, 'identical bytes')
     next = shot(1)
     assert.ok((await t.store.autoSnap()).frame, 'any byte change is a change')
@@ -190,7 +189,7 @@ test('finish, cancel and start --force stop the recorder before touching frames'
 
     await t.store.start({ auto: true })
     await t.store.start({ auto: true, force: true })
-    assert.deepEqual(t.log.slice(-2), ['stop 5002 session-folder=true', `spawn 5003 ${(await t.store.active())!.id} {"intervalMs":1000,"source":"auto","maxFrames":120,"maxSeconds":600}`])
+    assert.deepEqual(t.log.slice(-2), ['stop 5002 session-folder=true', `spawn 5003 ${(await t.store.active())!.id} {"intervalMs":250,"source":"auto","maxFrames":600,"maxSeconds":600}`])
     assert.deepEqual([...t.alive], [5003])
   } finally {
     await t.cleanup()
@@ -233,7 +232,7 @@ function loopHarness() {
 
 const tickOk = (frame: boolean): AutoSnapResult => ({ session: {} as Session, frame: frame ? ({} as AutoSnapResult['frame']) : null, warnings: [] })
 
-test('loop: interval is measured from tick start, ticks never overlap', async () => {
+test('loop at overlap 1: interval is measured from tick start, ticks never overlap', async () => {
   const t = await setup()
   try {
     const s = await t.store.start()
@@ -247,6 +246,8 @@ test('loop: interval is measured from tick start, ticks never overlap', async ()
       now: h.now,
       sleep: h.sleep,
       signal: h.ctrl.signal,
+      overlap: 1,
+      pointer: null,
       tick: async () => {
         assert.equal(running, false)
         running = true
@@ -260,7 +261,7 @@ test('loop: interval is measured from tick start, ticks never overlap', async ()
     assert.equal(exit.ticks, 5)
     assert.equal(exit.kept, 3)
     const stored = JSON.parse(await readFile(path.join(t.store.dir, s.id, 'session.json'), 'utf8')) as Session
-    assert.deepEqual(stored.recorderStopped, { reason: 'reached 5 s', at: h.now() })
+    assert.deepEqual(stored.recorderStopped, { code: 'max_seconds', reason: 'It reached its time limit of 5 seconds.', at: h.now() })
   } finally {
     await t.cleanup()
   }
@@ -271,11 +272,12 @@ test('loop: stops at maxFrames', async () => {
   try {
     const s = await t.store.start()
     const h = loopHarness()
-    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings: { ...settings, maxFrames: 3 }, now: h.now, sleep: h.sleep, signal: h.ctrl.signal })
+    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings: { ...settings, maxFrames: 3 }, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null })
     assert.equal(exit.reason, 'max_frames')
     assert.equal(exit.kept, 3)
     assert.equal((await t.store.active())?.frames.length, 3)
-    assert.match((await t.store.active())?.recorderStopped?.reason ?? '', /3 frames/)
+    assert.equal((await t.store.active())?.recorderStopped?.code, 'max_frames')
+    assert.equal((await t.store.active())?.recorderStopped?.reason, 'It reached its limit of 3 frames.')
   } finally {
     await t.cleanup()
   }
@@ -287,14 +289,14 @@ test('loop: stops when active.json names another session, or the folder is gone'
     const s = await t.store.start()
     const h = loopHarness()
     let n = 0
-    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, tick: async () => {
+    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null, tick: async () => {
       if (++n === 2) await writeFile(path.join(t.store.dir, 'active.json'), JSON.stringify({ sessionId: 'other' }))
       return tickOk(false)
     } })
     assert.deepEqual(exit, { reason: 'session_ended', ticks: 2, kept: 0 })
 
     const s2 = await t.store.start({ force: true })
-    const exit2 = await recordLoop({ store: t.store, sessionId: s2.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, tick: async () => {
+    const exit2 = await recordLoop({ store: t.store, sessionId: s2.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null, tick: async () => {
       await rm(path.join(t.store.dir, s2.id), { recursive: true })
       return tickOk(false)
     } })
@@ -303,7 +305,7 @@ test('loop: stops when active.json names another session, or the folder is gone'
 
     // autoSnap's no_session also ends it.
     const s3 = await t.store.start({ force: true })
-    const exit3 = await recordLoop({ store: t.store, sessionId: s3.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, tick: async () => {
+    const exit3 = await recordLoop({ store: t.store, sessionId: s3.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null, tick: async () => {
       throw new ProofError('no_session', 'gone')
     } })
     assert.equal(exit3.reason, 'session_ended')
@@ -318,7 +320,7 @@ test('loop: a signal finishes the current tick, then stops', async () => {
     const s = await t.store.start()
     const h = loopHarness()
     let finished = 0
-    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, tick: async () => {
+    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null, tick: async () => {
       h.ctrl.abort() // SIGTERM arrives mid-tick
       await new Promise((r) => setTimeout(r, 5))
       finished++
@@ -338,7 +340,7 @@ test('loop: 5 failed captures in a row stop it and record why; a success resets 
     const s = await t.store.start()
     const h = loopHarness()
     let n = 0
-    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, tick: async () => {
+    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null, tick: async () => {
       n++
       if (n === 3) return tickOk(false)
       throw new ProofError('capture_failed', `no tab ${n}`)
@@ -347,9 +349,214 @@ test('loop: 5 failed captures in a row stop it and record why; a success resets 
     assert.equal(exit.ticks, 8)
     assert.equal(exit.detail, 'no tab 8')
     const active = await t.store.active()
-    assert.equal(active?.recorderStopped?.reason, '5 captures in a row failed: no tab 8')
+    assert.equal(active?.recorderStopped?.code, 'capture_failed')
+    // A sentence a user can read; the raw error stays out of it.
+    assert.equal(active?.recorderStopped?.reason, stopReason('capture_failed', settings))
+    assert.doesNotMatch(active?.recorderStopped?.reason ?? '', /no tab/)
   } finally {
     await t.cleanup()
+  }
+})
+
+// ------------------------------------------------------------- overlap and ordering
+
+const okShot = (file: string) => ({ code: 0, stdout: JSON.stringify({ id: 'x', ok: true, result: { format: 'png', path: file } }), stderr: '' })
+
+/**
+ * A store whose browser captures take `delays[n]` ms (call n, from 0) and return picture
+ * `images[n]`, with a clock that moves 100 ms per reading, so each capture has its own `at`.
+ */
+async function overlapSetup(images: Buffer[], delays: number[]) {
+  const { root, cleanup } = await tempRoot()
+  let n = 0
+  let clock = T0
+  const f = fakeRun({
+    page: () => null,
+    override: async (c) => {
+      if (c.cmd !== 'orca' || c.args[0] !== 'screenshot') return undefined
+      const k = n++
+      const file = path.join(tmpdir(), `fake-shot-${process.pid}-${k}-${Math.random().toString(16).slice(2)}.png`)
+      await writeFile(file, images[k] ?? images[images.length - 1])
+      await new Promise((r) => setTimeout(r, delays[k] ?? 0))
+      return okShot(file)
+    },
+  })
+  const store = createProofStore({ root, run: f.run, now: () => (clock += 100), ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+  return { store, cleanup, ...f }
+}
+
+test('overlap: a capture that returns late is still decided and stored in start order', async () => {
+  // Capture 0 starts first but returns last; 1 is the same picture as 0; 2 changed.
+  const t = await overlapSetup([shot(0), shot(0), shot(80)], [60, 5, 20])
+  try {
+    await t.store.start()
+    const [a, b, c] = await Promise.all([
+      t.store.autoSnap({ source: 'browser' }),
+      t.store.autoSnap({ source: 'browser' }),
+      t.store.autoSnap({ source: 'browser' }),
+    ])
+    assert.equal(a.frame?.file, 'frame-001.png', 'the first started is the first frame')
+    assert.equal(b.frame, null, 'compared with capture 0, though it came back before it')
+    assert.equal(c.frame?.file, 'frame-002.png')
+    const s = await t.store.active()
+    assert.deepEqual(s!.frames.map((f) => f.file), ['frame-001.png', 'frame-002.png'])
+    assert.ok(s!.frames[0].at < s!.frames[1].at, 'at is when the capture started')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('overlap: a failed capture does not block the ones after it', async () => {
+  const t = await overlapSetup([shot(0), shot(40)], [30, 0])
+  try {
+    await t.store.start()
+    const results = await Promise.allSettled([
+      t.store.autoSnap({ source: 'browser' }),
+      t.store.autoSnap({ source: 'browser' }),
+    ])
+    assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'fulfilled'])
+    // Now one that throws in the middle of three.
+    const t2 = await tempRoot()
+    let n = 0
+    const f2 = fakeRun({
+      page: () => null,
+      override: async (c) => {
+        if (c.cmd !== 'orca' || c.args[0] !== 'screenshot') return undefined
+        const i = n++
+        await new Promise((r) => setTimeout(r, i === 0 ? 30 : 0))
+        if (i === 1) return { code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'browser_no_tab', message: 'x' } }), stderr: '' }
+        const file = path.join(tmpdir(), `fake-shot-${process.pid}-f${i}.png`)
+        await writeFile(file, shot(i * 40))
+        return okShot(file)
+      },
+    })
+    let clock = T0
+    const store2 = createProofStore({ root: t2.root, run: f2.run, now: () => (clock += 100), ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+    try {
+      await store2.start()
+      const r = await Promise.allSettled([0, 1, 2].map(() => store2.autoSnap({ source: 'browser' })))
+      assert.deepEqual(r.map((x) => x.status), ['fulfilled', 'rejected', 'fulfilled'])
+      assert.deepEqual((await store2.active())!.frames.map((f) => f.file), ['frame-001.png', 'frame-002.png'])
+    } finally {
+      await t2.cleanup()
+    }
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('loop: at most `overlap` captures in flight, one started every interval', async () => {
+  const t = await setup()
+  try {
+    const s = await t.store.start()
+    const h = loopHarness()
+    let inFlight = 0
+    let most = 0
+    const exit = await recordLoop({
+      store: t.store, sessionId: s.id, settings: { ...settings, intervalMs: 250, maxSeconds: 3 },
+      now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 3, pointer: null,
+      tick: async () => {
+        most = Math.max(most, ++inFlight)
+        await new Promise((r) => setTimeout(r, 15)) // slower than the (instant) interval
+        inFlight--
+        return tickOk(false)
+      },
+    })
+    assert.equal(exit.reason, 'max_seconds')
+    assert.equal(most, 3)
+    assert.equal(exit.ticks, 12)
+    assert.equal(inFlight, 0, 'it waited for every capture before it stopped')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+// ------------------------------------------------------------- the pointer
+
+test('loop: the pointer is read for browser captures only, and its failures are ignored', async () => {
+  const t = await setup()
+  try {
+    const run = async (source: RecordSettings['source'], pointer: () => Promise<unknown>) => {
+      const s = await t.store.start({ force: true })
+      const h = loopHarness()
+      return recordLoop({
+        store: t.store, sessionId: s.id, settings: { ...settings, source, intervalMs: 250, maxSeconds: 2 },
+        // The pointer loop's waits take real time and leave the clock alone, so captures set the pace.
+        now: h.now, sleep: async (ms) => (ms === POINTER_EVERY_MS ? new Promise((r) => setTimeout(r, 2)) : h.sleep(ms)),
+        signal: h.ctrl.signal, overlap: 1, pointer,
+        tick: async () => {
+          await new Promise((r) => setTimeout(r, 1))
+          return { session: {} as Session, frame: { source: source === 'window' ? 'window' : 'browser' } as AutoSnapResult['frame'], warnings: [] }
+        },
+      })
+    }
+    let calls = 0
+    const browser = await run('browser', async () => {
+      calls++
+      throw new Error('eval timed out')
+    })
+    assert.equal(browser.reason, 'max_seconds', 'a failing drain never stops the recorder')
+    assert.ok(calls > 0)
+    for (const source of ['window', 'file'] as const) {
+      let n = 0
+      await run(source, async () => void n++)
+      assert.equal(n, 0, `no eval for ${source}`)
+    }
+    let n = 0
+    await run('auto', async () => void n++)
+    assert.ok(n > 0, 'auto reads the pointer once a browser frame was kept')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('pollPointer drains through orca eval, thins, and stores; every failure is silent', async () => {
+  let reply: () => { code: number; stdout: string; stderr: string } | Promise<never> = () => ({ code: 0, stdout: '', stderr: '' })
+  const { root, cleanup } = await tempRoot()
+  const f = fakeRun({ override: async (c) => (c.cmd === 'orca' && c.args[0] === 'eval' ? reply() : undefined) })
+  let clock = T0
+  const store = createProofStore({ root, run: f.run, now: () => clock, ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+  const drain = (ev: unknown[], pageNow = T0) =>
+    ({ code: 0, stdout: JSON.stringify({ ok: true, result: { result: JSON.stringify({ w: 1000, h: 800, now: pageNow, ev }), origin: 'x' } }), stderr: '' })
+  try {
+    const s = await store.start()
+    reply = () => drain([
+      { k: 'move', x: 1, y: 1, t: T0 - 900 },
+      { k: 'move', x: 2, y: 1, t: T0 - 800 }, // too soon and too close
+      { k: 'move', x: 300, y: 200, t: T0 - 500 },
+      { k: 'input', x: 400.4, y: 100.6, t: T0 - 400 },
+      { k: 'input', x: 400.4, y: 100.6, t: T0 - 300 }, // same field, same burst
+      { k: 'click', x: 500, y: 600, t: T0 - 100 },
+      { k: 'bogus', x: 1, y: 1, t: T0 },
+    ])
+    assert.equal(await store.pollPointer(s.id), 4)
+    assert.deepEqual(f.of('orca').at(-1)!.args, pointerEvalArgs(root))
+    const p = (await store.active())!.pointer
+    assert.deepEqual(p.map((e) => [e.kind, e.x, e.y, e.at]), [
+      ['move', 1, 1, T0 - 900], ['move', 300, 200, T0 - 500], ['input', 400, 101, T0 - 400], ['click', 500, 600, T0 - 100],
+    ])
+    assert.deepEqual(p[0].viewport, { width: 1000, height: 800 })
+
+    // A page clock 5 s ahead is moved onto ours.
+    reply = () => drain([{ k: 'click', x: 1, y: 1, t: T0 + 5000 }], T0 + 5000)
+    assert.equal(await store.pollPointer(s.id), 1)
+    assert.equal((await store.active())!.pointer.at(-1)!.at, T0)
+
+    const before = (await store.active())!.pointer.length
+    for (const bad of [
+      () => ({ code: 1, stdout: JSON.stringify({ ok: false, error: { code: 'browser_no_tab' } }), stderr: '' }),
+      () => ({ code: 0, stdout: 'not json', stderr: '' }),
+      () => ({ code: 0, stdout: JSON.stringify({ ok: true, result: { result: '"nope"' } }), stderr: '' }),
+      () => Promise.reject(new Error('timed out')),
+    ]) {
+      reply = bad
+      assert.equal(await store.pollPointer(s.id), 0)
+    }
+    assert.equal((await store.active())!.pointer.length, before)
+    assert.equal(await store.pollPointer('no-such-session'), 0)
+    clock += 1
+  } finally {
+    await cleanup()
   }
 })
 
