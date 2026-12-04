@@ -32,6 +32,28 @@ Limits:
   route. `wf-recorder`, `grim` and OBS are not installed. Orca runs native Wayland, so
   `x11grab` sees nothing.
 
+## Route A2: record only the Orca window (proven, chosen)
+
+After the owner said to pick the best option overall, a second GNOME route was tried.
+`org.gnome.Mutter.ScreenCast` needs no prompt either: `CreateSession`, `RecordWindow` with no
+window id (it records the focused window), `Start`, and a PipeWire stream appears that
+`gst-launch-1.0 pipewiresrc` can encode. Tried here: 105 frames in 3.8 s.
+
+- The stream holds the Orca window and nothing else: no top bar, no notifications, no other
+  window. A whole-screen recording (`RecordMonitor`, or Route A) holds all of those.
+- It arrives at twice the logical size (3072x1920 on a 1536x960 logical screen), so it is
+  scaled down while recording.
+- It records whichever window has focus. The recorder checks a still against the stream one
+  second in and stops when Orca is not the focused window.
+
+Also tried and dead on this machine: `ffmpeg -f x11grab` (black frames, Orca is native
+Wayland), `ffmpeg -f kmsgrab` (cannot open the display device), and `getDisplayMedia` inside
+the page (permission denied).
+
+**Choice:** window-only recording (A2) is the main backend on GNOME; whole-screen recording
+(A) is the fallback when GStreamer's PipeWire source is missing. Capture sits behind one small
+interface so ffmpeg backends for X11, macOS and Windows can be added; those are untested.
+
 ## Route B: step the page's animations (proven)
 
 `orca eval` can pause every CSS and Web Animations API animation on the page
