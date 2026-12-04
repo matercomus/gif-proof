@@ -78,6 +78,8 @@ export function prepareArgs(o: {
     if (o.caption.leftFile) parts.push(`drawtext=textfile=${o.caption.leftFile}:${common}:fontcolor=${TEXT_COLOR}:x=${pad}`)
     parts.push(`drawtext=textfile=${o.caption.rightFile}:${common}:fontcolor=${MUTED_COLOR}:x=w-tw-${pad}`)
   }
+  // One pixel format for every frame: the concat demuxer fails on a mix (a grey PNG among RGB ones).
+  parts.push('format=rgb24')
   return ['-hide_banner', '-loglevel', 'error', '-y', '-i', o.input, '-vf', parts.join(','), '-frames:v', '1', '-update', '1', o.output]
 }
 

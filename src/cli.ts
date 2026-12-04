@@ -37,7 +37,7 @@ const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const USAGE = `orca-gif-proof: record a GIF proof of your work, a short captioned clip.
 
 Usage:
-  orca-gif-proof start   [--manual] [--interval <seconds>] [--source auto|browser|window]
+  orca-gif-proof start   [--manual] [--video] [--interval <seconds>] [--source auto|browser|window]
                          [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
   orca-gif-proof snap    [--label "<text>"] [--source auto|browser|window|file] [--file <image>]
                          [--worktree <sel>] [--json]
@@ -47,7 +47,7 @@ Usage:
   orca-gif-proof list    [--json]      finished proofs, newest first
   orca-gif-proof remove <id>
   orca-gif-proof cancel
-  orca-gif-proof doctor  [--json]      check ffmpeg and Orca
+  orca-gif-proof doctor  [--json]      check ffmpeg, Orca and video recording
   orca-gif-proof install-skill [--scope worktree|user] [--worktree <sel>] [--json]
   orca-gif-proof --help | --version
 
@@ -58,6 +58,11 @@ changed; in the browser it also follows the pointer. snap --label "<text>" adds 
 frame at a moment that matters. start --manual records frames only on snap. The recorder
 stops by itself after --max-frames (600) or --max-seconds (600), and when the session is
 finished or cancelled.
+
+start --video also records the Orca window at 30 frames a second, for animations stills
+cannot show; the tab must stay visible on screen, it works on GNOME only today, and it falls
+back to stills (saying why) when it cannot record. finish then writes <name>.mp4 beside the
+GIF and cuts the GIF from the video; --fps does not apply to a video session.
 
 finish plays frames in real time: each shows as long as it was on screen, at most
 --max-hold (1.5 s) so waiting is cut; a label stays up until the next one; a cursor glides
@@ -71,7 +76,7 @@ Exit codes: 0 ok, 1 failure, 2 bad usage, 3 ffmpeg missing.`
 type Spec = { flags: string[]; values: string[]; positional: number }
 const COMMON = { flags: ['json'], values: ['worktree'] }
 const SPECS: Record<string, Spec> = {
-  start: { flags: ['force', 'manual'], values: ['interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
+  start: { flags: ['force', 'manual', 'video'], values: ['interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
   record: { flags: [], values: ['session', 'root'], positional: 0 },
   snap: { flags: [], values: ['label', 'source', 'file'], positional: 0 },
   finish: { flags: ['keep-frames', 'no-cursor'], values: ['fps', 'out', 'max-hold', 'max-width'], positional: 0 },
@@ -152,9 +157,16 @@ function kb(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
+/** What start says about video: recording, or why not. Empty when video was not asked for. */
+function videoLine(s: Session): string {
+  if (s.video) return `Video: recording the screen at 30 frames a second (${s.video.backend}); keep the tab visible until finish.\n`
+  if (s.videoUnavailable) return `Video: not recording, stills only. ${s.videoUnavailable}\n`
+  return ''
+}
+
 function proofLine(p: Proof): string {
   const when = new Date(p.createdAt).toLocaleString()
-  return `${p.id}  ${p.frameCount} frame${p.frameCount === 1 ? '' : 's'}  ${secs(p.durationMs)}  ${p.width}x${p.height}  ${kb(p.bytes)}  ${when}\n  ${p.embedPath}`
+  return `${p.id}  ${p.frameCount} frame${p.frameCount === 1 ? '' : 's'}  ${secs(p.durationMs)}  ${p.width}x${p.height}  ${kb(p.bytes)}${p.video ? `  + video ${kb(p.video.bytes)}` : ''}  ${when}\n  ${p.embedPath}`
 }
 
 export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<number> {
@@ -224,8 +236,9 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const interval = num('interval', 0.1)
         const maxFrames = num('max-frames', 1, true)
         const maxSeconds = num('max-seconds', 1)
-        if (manual && (source || interval !== undefined || maxFrames !== undefined || maxSeconds !== undefined)) {
-          throw new UsageError('--manual takes no recorder options (--interval, --source, --max-frames, --max-seconds)')
+        const video = a.flags.has('video')
+        if (manual && (video || source || interval !== undefined || maxFrames !== undefined || maxSeconds !== undefined)) {
+          throw new UsageError('--manual takes no recorder options (--video, --interval, --source, --max-frames, --max-seconds)')
         }
         const s = await store.start({
           force: a.flags.has('force'),
@@ -234,18 +247,20 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           source: source as CaptureSource | undefined,
           maxFrames,
           maxSeconds,
+          video: video || undefined,
         })
         if (manual) {
           return ok(s, `Recording ${s.id} in ${root}, manual: frames only on snap.\nNext: orca-gif-proof snap --label "<what this step shows>" once per step, then orca-gif-proof finish`)
         }
         const r = s.recorder
         if (!r) {
-          return ok(s, `Recording ${s.id} in ${root}, but the recorder process is not running, so frames come only from snap.\nNext: orca-gif-proof snap --label "<what this step shows>", then orca-gif-proof finish`)
+          return ok(s, `Recording ${s.id} in ${root}, but the recorder process is not running, so frames come only from snap.\n${videoLine(s)}Next: orca-gif-proof snap --label "<what this step shows>", then orca-gif-proof finish`)
         }
         const every = `every ${r.intervalMs / 1000} s from ${r.source === 'auto' ? 'the Orca browser tab, else the Orca window' : `the ${r.source}`}`
         return ok(
           s,
           `Recording ${s.id} in ${root}: capturing ${every}, keeping a frame whenever the picture changes${r.source === 'window' ? '' : ' and following the pointer in the browser'}.\n` +
+            videoLine(s) +
             `Just do your work. At a key moment, orca-gif-proof snap --label "<what it shows>" adds a labelled frame.\n` +
             `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
         )
@@ -290,8 +305,9 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const md = proofMarkdown(p)
         if (!json) for (const w of p.warnings ?? []) err(`warning: ${w}`)
         if (json) return ok({ ...p, markdown: md }, '')
-        const timing = p.fps ? `${p.fps} fps` : 'real timing'
-        return ok(p, `GIF proof: ${p.path}\n${p.frameCount} frame${p.frameCount === 1 ? '' : 's'}, ${secs(p.durationMs)} (${timing}), ${p.width}x${p.height}, ${kb(p.bytes)}.\nPaste into your summary:\n\n${md}`)
+        const timing = p.video ? `${p.fps} fps, cut from the video` : p.fps ? `${p.fps} fps` : 'real timing'
+        const vid = p.video ? `\nVideo: ${p.video.path}, ${secs(p.video.durationMs)} at ${p.video.fps} fps, ${p.video.width}x${p.video.height}, ${kb(p.video.bytes)}.` : ''
+        return ok(p, `GIF proof: ${p.path}\n${p.frameCount} frame${p.frameCount === 1 ? '' : 's'}, ${secs(p.durationMs)} (${timing}), ${p.width}x${p.height}, ${kb(p.bytes)}.${vid}\nPaste into your summary:\n\n${md}`)
       }
       case 'status': {
         const s = await store.active()
@@ -304,9 +320,10 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
             : 'No recorder: frames only on snap.'
         const clicks = s.pointer.filter((e) => e.kind === 'click' || e.kind === 'input').length
         const ptr = s.pointer.length ? ` Pointer: ${clicks} click${clicks === 1 ? '' : 's'} or field${clicks === 1 ? '' : 's'} seen.` : ''
+        const vid = s.video ? ` Video recording (${s.video.backend}, pid ${s.video.pid}).` : s.videoUnavailable ? ` No video: ${s.videoUnavailable}` : ''
         return ok(
           s,
-          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}${ptr}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
+          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}${vid}${ptr}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
         )
       }
       case 'record': {
@@ -363,6 +380,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           `ffmpeg: ${pf.ffmpeg.version ?? 'ok'}`,
           `captions (drawtext): ${pf.ffmpeg.drawtext ? 'yes' : 'no, frames will have no caption bar'}`,
           `orca: ${pf.orca.ok ? 'ok' : 'not answering; use snap --file <image>'}`,
+          `video (start --video): ${pf.screencast.ok ? `yes, ${pf.screencast.backend}. ${pf.screencast.reason}` : `no, stills only. ${pf.screencast.reason}`}`,
         ]
         return ok(pf, lines.join('\n'))
       }

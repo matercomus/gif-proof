@@ -5,16 +5,18 @@ import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { main, type CliIo } from './cli.ts'
 import { fakeRun, pngBytes, tempRoot, type FakeOptions } from './core/test-helpers.ts'
+import type { ScreencastFns } from './core/types.ts'
 
 const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
 
-async function cli(fake: FakeOptions = {}) {
+async function cli(fake: FakeOptions = {}, screencast: Partial<ScreencastFns> = {}) {
   const { root, cleanup } = await tempRoot()
   const f = fakeRun(fake)
+  const sc: Partial<ScreencastFns> = { detect: async () => ({ ok: false, reason: 'No screen recorder here.' }), ...screencast }
   const io = (): Partial<CliIo> & { out: string[]; err: string[] } => {
     const out: string[] = []
     const err: string[] = []
-    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: {}, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {} } }
+    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: {}, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {}, screencast: sc } }
   }
   const call = async (...argv: string[]) => {
     const i = io()
@@ -276,5 +278,40 @@ test('finish flags: --max-hold, --max-width, --no-cursor; --fps excludes the rea
     assert.match((await t.call('finish', '--fps', '2')).out, /\n1 frame, 1\.5 s \(2 fps\)/)
   } finally {
     await t.cleanup()
+  }
+})
+
+test('start --video: falls back with one sentence and exit 0; status and doctor say why; --manual refuses it', async () => {
+  const t = await cli({ browser: { error: 'browser_no_tab' } })
+  try {
+    const r = await t.call('start', '--video')
+    assert.equal(r.code, 0)
+    assert.match(r.out, /\nVideo: not recording, stills only\. No screen recorder here\.\n/)
+    const st = await t.call('status')
+    assert.match(st.out, / No video: No screen recorder here\./)
+    const d = await t.call('doctor')
+    assert.match(d.out, /video \(start --video\): no, stills only\. No screen recorder here\./)
+    assert.deepEqual((await t.json('doctor')).body.result.screencast, { ok: false, backend: null, reason: 'No screen recorder here.' })
+    const m = await t.call('start', '--manual', '--video', '--force')
+    assert.equal(m.code, 2)
+    assert.match(m.err, /--manual takes no recorder options \(--video/)
+  } finally {
+    await t.cleanup()
+  }
+  const v = await cli({}, {
+    detect: async () => ({ ok: true, backend: 'gnome-window', fallback: null, reason: 'Mutter can record the focused window.', gjs: 'gjs', helper: 'h' }),
+    start: async (o) => ({ backend: o.backend, pid: 99, file: `${o.file}.mkv`, startedAt: T0, log: `${o.file}.log` }),
+  })
+  try {
+    const r = await v.call('start', '--video')
+    assert.equal(r.code, 0)
+    assert.match(r.out, /\nVideo: recording the screen at 30 frames a second \(gnome-window\); keep the tab visible until finish\.\n/)
+    assert.match((await v.call('status')).out, / Video recording \(gnome-window, pid 99\)\./)
+    const f = await v.call('finish', '--fps', '2')
+    assert.equal(f.code, 2, '--fps with a video session is a usage error')
+    assert.match(f.err, /fps does not apply\nFinish without --fps\./)
+    assert.match((await v.call('--help')).out, /start --video also records the Orca window at 30 frames a second/)
+  } finally {
+    await v.cleanup()
   }
 })

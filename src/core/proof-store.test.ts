@@ -6,15 +6,16 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, ProofError, proofMarkdown, realRun, resolveRoot } from './proof-store.ts'
 import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, paletteArgs, pngSize, prepareArgs } from './ffmpeg.ts'
-import type { Proof } from './types.ts'
+import type { Proof, ProofStoreOptions } from './types.ts'
 import { fakeRun, pngBytes, shot, tempRoot, type FakeOptions } from './test-helpers.ts'
 
 const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
 
-async function setup(fake: FakeOptions = {}, now = () => T0) {
+async function setup(fake: FakeOptions = {}, now = () => T0, extra: Partial<ProofStoreOptions> = {}) {
   const { root, cleanup } = await tempRoot()
   const f = fakeRun(fake)
-  const store = createProofStore({ root, run: f.run, now, ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+  const noVideo = { detect: async () => ({ ok: false as const, reason: 'No screen recorder here.' }) }
+  const store = createProofStore({ root, run: f.run, now, ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git', screencast: noVideo, ...extra })
   const png = async (name: string, w = 1280, h = 720) => {
     const p = path.join(root, name)
     await writeFile(p, pngBytes(w, h))
@@ -142,7 +143,7 @@ test('finish caption: fits, pads a bar and draws text from files, never the labe
     // 1280 wide is scaled to the default 960: font 20, bar 40, pad 16.
     assert.match(vf, /^scale=960:540:force_original_aspect_ratio=decrease:flags=lanczos,pad=960:540:.*,setsar=1,pad=iw:ih\+40:0:0:color=0x16181d,/)
     assert.match(vf, /drawtext=textfile=cap-001-left\.txt:fontsize=20:expansion=none:/)
-    assert.match(vf, /drawtext=textfile=cap-001-right\.txt:.*:x=w-tw-16$/)
+    assert.match(vf, /drawtext=textfile=cap-001-right\.txt:.*:x=w-tw-16,format=rgb24$/)
     assert.equal(call.cwd, path.join(t.store.dir, s.id))
     assert.deepEqual(call.args.slice(0, 6), ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'frame-001.png'])
   } finally {
@@ -296,6 +297,7 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
       bytes: (await stat(path.join(t.store.dir, 'proof-20261204-090507.gif'))).size,
       labels: ['One', 'Three'],
       sessionId: s.id,
+      video: null,
     }
     assert.deepEqual(proof, expected)
     assert.equal(proofMarkdown(proof), '![GIF proof: One](.orca/gif-proofs/proof-20261204-090507.gif)')
@@ -431,7 +433,7 @@ test('finish: frames of other sizes are fitted to the first frame, all scaled to
     assert.match(vf, /^scale=800:500:force_original_aspect_ratio=decrease:flags=lanczos,pad=800:500:\(ow-iw\)\/2:\(oh-ih\)\/2:color=0x16181d,setsar=1,/)
     assert.deepEqual(
       prepareArgs({ input: 'a.png', output: 'b.png', width: 10, height: 8, caption: null }),
-      ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'a.png', '-vf', 'scale=10:8:force_original_aspect_ratio=decrease:flags=lanczos,pad=10:8:(ow-iw)/2:(oh-ih)/2:color=0x16181d,setsar=1', '-frames:v', '1', '-update', '1', 'b.png']
+      ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'a.png', '-vf', 'scale=10:8:force_original_aspect_ratio=decrease:flags=lanczos,pad=10:8:(ow-iw)/2:(oh-ih)/2:color=0x16181d,setsar=1,format=rgb24', '-frames:v', '1', '-update', '1', 'b.png']
     )
     await t.store.start()
     await t.store.snap({ file: await t.png('a.png', 640, 480) })
@@ -572,7 +574,11 @@ test('preflight: ffmpeg version, drawtext, orca; hint when ffmpeg is missing', a
   const missing = await setup({ noFfmpeg: true, orcaStatus: false })
   const noText = await setup({ noDrawtext: true })
   try {
-    assert.deepEqual(await ok.store.preflight(), { ffmpeg: { ok: true, version: '7.1-test', drawtext: true, hint: null }, orca: { ok: true } })
+    assert.deepEqual(await ok.store.preflight(), {
+      screencast: { ok: false, backend: null, reason: 'No screen recorder here.' },
+      ffmpeg: { ok: true, version: '7.1-test', drawtext: true, hint: null },
+      orca: { ok: true },
+    })
     const m = await missing.store.preflight()
     assert.equal(m.ffmpeg.ok, false)
     assert.equal(m.ffmpeg.drawtext, false)

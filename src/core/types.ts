@@ -2,6 +2,15 @@
 // Erasable TypeScript only (no enums, namespaces or parameter properties): Node runs these
 // files with built-in type stripping and Orca transpiles them without a build step.
 
+import type {
+  locate,
+  renderScreencast,
+  ScreencastAvailability,
+  ScreencastHandle,
+  StartOptions as ScreencastStartOptions,
+  StopResult,
+} from './screencast.ts'
+
 export type RunResult = { code: number; stdout: string; stderr: string }
 
 /**
@@ -72,7 +81,12 @@ export type VideoRecording = {
   pid: number
   /** The raw recording inside the session folder. */
   file: string
+  /** ms since epoch of video time 0. */
   startedAt: number
+  /** The recording helper's log beside `file`, which `stop` reads. */
+  log: string
+  /** The scale the start check found the page at in the recording, a hint for `finish`. */
+  scale: number | null
 }
 export type RecorderStopCode = 'max_frames' | 'max_seconds' | 'capture_failed' | 'stopped'
 export type PointerEvent = {
@@ -234,6 +248,20 @@ export type ProofStoreOptions = {
   /** Whether a pid is alive, and how to stop it. Defaults use `process.kill`. */
   isAlive?: (pid: number) => boolean
   stopProcess?: (pid: number) => Promise<void>
+  /**
+   * The true screen recording (`start --video`). Defaults: the functions of `screencast.ts`
+   * (GNOME). Tests inject fakes; any function left out uses the default.
+   */
+  screencast?: Partial<ScreencastFns>
+}
+
+/** The `screencast.ts` functions the store calls, so tests can replace them. */
+export type ScreencastFns = {
+  detect: (run: Run) => Promise<ScreencastAvailability>
+  start: (o: ScreencastStartOptions) => Promise<ScreencastHandle>
+  stop: (h: ScreencastHandle) => Promise<StopResult>
+  locate: typeof locate
+  render: typeof renderScreencast
 }
 
 export interface ProofStore {

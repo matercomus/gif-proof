@@ -16,6 +16,7 @@ import type {
   ProofErrorCode,
   ProofStore,
   ProofStoreOptions,
+  ProofVideo,
   PointerEvent,
   Recorder,
   RecorderStopCode,
@@ -26,6 +27,8 @@ import type {
   SnapOptions,
   SnapResult,
   StartOptions,
+  ScreencastFns,
+  VideoRecording,
 } from './types.ts'
 import {
   captionLeftText,
@@ -64,6 +67,8 @@ import {
 } from './timeline.ts'
 import { cursorHeight, cursorSprite, ringSprites } from './sprites.ts'
 import { parsePointerReply, pointerEvalArgs, thinPointer } from './pointer.ts'
+import { detectScreencast, locate, renderScreencast, startScreencast, stopScreencast, type MediaInfo, type ScreencastHandle } from './screencast.ts'
+import { cutRange, locateMoments, sentence, videoCaptions } from './video.ts'
 
 /** GitHub refuses images above this size in Markdown, so `finish` warns past it. */
 export const GIF_WARN_BYTES = 10 * 1024 * 1024
@@ -225,7 +230,23 @@ type Sidecar = {
   height: number
   labels: string[]
   sessionId: string
+  /** The MP4 cut from the screen recording, when there is one. */
+  video?: SidecarVideo | null
 }
+
+type SidecarVideo = {
+  /** File name beside the GIF. */
+  file: string
+  /** Copy beside the GIF's copy, relative to the root; null when none. */
+  copy: string | null
+  fps: number
+  durationMs: number
+  width: number
+  height: number
+}
+
+/** Screen recording frame rate. */
+export const VIDEO_FPS = 30
 
 const toPosix = (p: string) => p.split(path.sep).join('/')
 
@@ -303,6 +324,16 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const isAlive = opts.isAlive ?? defaultIsAlive
   const stopProcess = opts.stopProcess ?? ((pid: number) => defaultStopProcess(pid, isAlive))
   const spawnRecorder = opts.spawnRecorder ?? ((session: Session) => defaultSpawnRecorder(session, root))
+  // ffprobe sits beside ffmpeg.
+  const ffprobeBin = ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
+  const sc: ScreencastFns = {
+    detect: (r) => detectScreencast(r),
+    start: (o) => startScreencast(o),
+    stop: (h) => stopScreencast(h),
+    locate,
+    render: renderScreencast,
+    ...opts.screencast,
+  }
   const activeFile = path.join(dir, 'active.json')
   const sessionDir = (id: string) => path.join(dir, id)
   const sessionFile = (id: string) => path.join(dir, id, 'session.json')
@@ -323,7 +354,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const s = await readJson<Session>(sessionFile(id))
     if (!s || !Array.isArray(s.frames)) return null
     const frames = s.frames.map((f) => ({ file: f.file, label: f.label ?? null, at: f.at, source: f.source, auto: f.auto === true }))
-    return { ...s, frames, recorder: s.recorder ?? null, pointer: Array.isArray(s.pointer) ? s.pointer : [] }
+    return { ...s, frames, recorder: s.recorder ?? null, pointer: Array.isArray(s.pointer) ? s.pointer : [], video: s.video ?? null }
   }
 
   /** The stored session with `recorder` cleared unless its process is alive. */
@@ -359,6 +390,21 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
   }
 
+  /** The screen recording's handle, for `screencast.ts`. */
+  function handle(v: VideoRecording): ScreencastHandle {
+    return { backend: v.backend as ScreencastHandle['backend'], pid: v.pid, file: v.file, startedAt: v.startedAt, log: v.log }
+  }
+
+  /**
+   * Stops a session's screen recording without keeping it (cancel, start --force): the
+   * session folder, with the raw recording in it, is deleted next. Never throws.
+   */
+  async function killVideo(id: string | null): Promise<void> {
+    if (!id) return
+    const v = (await readSession(id))?.video
+    if (v && v.pid > 0 && v.pid !== process.pid && isAlive(v.pid)) await stopProcess(v.pid).catch(() => {})
+  }
+
   async function dropActive(id: string | null): Promise<void> {
     if (id) await rm(sessionDir(id), { recursive: true, force: true })
     await rm(activeFile, { force: true })
@@ -383,6 +429,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   async function start(o: StartOptions = {}): Promise<Session> {
+    if (o.video && !o.auto) throw new ProofError('invalid', 'Video recording needs the automatic recorder, not a manual session')
     const settings = o.auto ? recorderSettings(o) : null
     const current = await active()
     if (current && !o.force) {
@@ -395,6 +442,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     await ensureDir()
     const oldId = current?.id ?? (await activeId())
     await stopRecorder(oldId)
+    await killVideo(oldId)
     await dropActive(oldId)
     const startedAt = now()
     const session: Session = {
@@ -405,6 +453,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       frames: [],
       recorder: null,
       pointer: [],
+      video: null,
     }
     await mkdir(sessionDir(session.id))
     await writeJsonAtomic(sessionFile(session.id), session)
@@ -420,10 +469,58 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       await dropActive(session.id)
       throw new ProofError('invalid', `Could not start the recorder: ${(err as Error).message}`)
     }
-    const updated = await updateSession(session.id, (s) => {
+    let updated = await updateSession(session.id, (s) => {
       s.recorder = { pid, startedAt, ...settings }
     })
+    if (o.video) {
+      const v = await startVideo(session.id, settings)
+      updated =
+        (await updateSession(session.id, (s) => {
+          if ('video' in v) s.video = v.video
+          else s.videoUnavailable = v.unavailable
+        })) ?? updated
+    }
     return live(updated ?? session)
+  }
+
+  /**
+   * Starts the screen recording beside the stills. Never throws: anything that keeps video
+   * from recording comes back as one plain sentence, and the session records stills only.
+   */
+  async function startVideo(id: string, settings: Omit<Recorder, 'pid' | 'startedAt'>): Promise<{ video: VideoRecording } | { unavailable: string }> {
+    const sdir = sessionDir(id)
+    try {
+      const avail = await sc.detect(run)
+      if (!avail.ok) return { unavailable: avail.reason }
+      // The check still is what the stills record: the tab, or the Orca window.
+      const still = async (): Promise<{ file: string; at: number } | null> => {
+        const dest = path.join(sdir, `confirm-${randomBytes(3).toString('hex')}.png`)
+        const sources: Exclude<CaptureSource, 'auto'>[] = settings.source === 'auto' ? ['browser', 'window'] : [settings.source]
+        for (const src of sources) {
+          const at = now()
+          if ((await captureFrom(src, dest, undefined)).ok) return { file: dest, at }
+        }
+        return null
+      }
+      const h = await sc.start({
+        backend: avail.backend,
+        file: path.join(sdir, 'screen'),
+        fps: VIDEO_FPS,
+        maxSeconds: settings.maxSeconds,
+        watchDir: sdir,
+        confirm: { run, still },
+      })
+      return { video: { backend: h.backend, pid: h.pid, file: h.file, startedAt: h.startedAt, log: h.log, scale: h.located?.scale ?? null } }
+    } catch (err) {
+      const msg = String((err as Error)?.message ?? err)
+      // Mutter refuses new recordings while the screen is locked.
+      if (/session creation inhibited/i.test(msg)) return { unavailable: 'GNOME is not allowing screen recording right now, most likely because the screen is locked.' }
+      return { unavailable: sentence(msg) }
+    } finally {
+      for (const name of await readdir(sdir).catch(() => [] as string[])) {
+        if (/^confirm-[0-9a-f]+\.png$/.test(name)) await rm(path.join(sdir, name), { force: true })
+      }
+    }
   }
 
   async function ffmpegMissing(): Promise<boolean> {
@@ -432,10 +529,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   async function preflight(): Promise<Preflight> {
-    const [ver, filters, orca] = await Promise.all([
+    const [ver, filters, orca, video] = await Promise.all([
       run(ffmpegBin, ['-version'], { timeoutMs: 15_000 }),
       run(ffmpegBin, ['-hide_banner', '-filters'], { timeoutMs: 15_000 }),
       run(orcaBin, ['status', '--json'], { timeoutMs: 15_000 }),
+      sc.detect(run).catch((err: Error) => ({ ok: false as const, reason: `The video recording check failed: ${err?.message ?? err}` })),
     ])
     const ok = ver.code === 0
     const version = ok ? (/ffmpeg version (\S+)/.exec(ver.stdout)?.[1] ?? ver.stdout.split('\n')[0].trim()) || null : null
@@ -444,7 +542,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     try {
       orcaOk = orca.code === 0 && JSON.parse(orca.stdout).ok === true
     } catch {}
-    return { ffmpeg: { ok, version, drawtext, hint: ok ? null : installHint() }, orca: { ok: orcaOk } }
+    const screencast = { ok: video.ok, backend: video.ok ? video.backend : null, reason: video.reason }
+    return { screencast, ffmpeg: { ok, version, drawtext, hint: ok ? null : installHint() }, orca: { ok: orcaOk } }
   }
 
   /** Captures into `dest` from one concrete source. */
@@ -691,7 +790,18 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       bytes: st.size,
       labels: Array.isArray(s.labels) ? s.labels : [],
       sessionId: s.sessionId,
+      video: await videoOf(s),
     }
+  }
+
+  /** The proof's MP4 as the sidecar records it, while the file is there. */
+  async function videoOf(s: Sidecar): Promise<ProofVideo | null> {
+    const v = s.video
+    if (!v || typeof v.file !== 'string' || v.file !== `${s.id}.mp4`) return null
+    const file = path.join(dir, v.file)
+    const st = await stat(file).catch(() => null)
+    if (!st?.isFile()) return null
+    return { path: file, bytes: st.size, fps: v.fps, durationMs: v.durationMs, width: v.width, height: v.height }
   }
 
   async function list(): Promise<Proof[]> {
@@ -743,171 +853,306 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return { fps, maxHoldMs, cursor: o.cursor !== false, maxWidth }
   }
 
+  /**
+   * Cuts the proof from the session's screen recording: stops it, finds the page in it with
+   * two kept stills far apart, and renders `<sdir>/cut.mp4` and `cut.gif`. Any miss answers
+   * why, and the caller builds the GIF from the stills. Never uses the recording without a
+   * verified hit, because a wrong crop would publish whatever else was on screen.
+   */
+  async function cutVideo(
+    video: VideoRecording,
+    frames: Frame[],
+    sdir: string,
+    maxWidth: number
+  ): Promise<{ ok: true; mp4: MediaInfo; gif: MediaInfo; warnings: string[] } | { ok: false; reason: string }> {
+    const msg = (err: unknown) => String((err as Error)?.message ?? err).replace(/\.$/, '')
+    let file: string
+    try {
+      file = (await sc.stop(handle(video))).file
+    } catch (err) {
+      return { ok: false, reason: `the recording is missing or unreadable (${msg(err)})` }
+    }
+    const endAt = now()
+    const sizes = await Promise.all(frames.map(async (f) => pngSize(await readFile(path.join(sdir, f.file)).catch(() => new Uint8Array()))))
+    const m = locateMoments(frames, (i) => sizes[i], video.startedAt, endAt)
+    if (!m) return { ok: false, reason: 'no still stayed on screen long enough to find the page in the recording' }
+    const tools = { ffmpegBin, ffprobeBin }
+    let hit: Awaited<ReturnType<ScreencastFns['locate']>>
+    try {
+      hit = await sc.locate(run, {
+        ...tools,
+        video: file,
+        still: path.join(sdir, m.first.frame.file),
+        atMs: m.first.atMs,
+        scale: video.scale ?? undefined,
+        verify: { still: path.join(sdir, m.verify.frame.file), atMs: m.verify.atMs },
+      })
+    } catch (err) {
+      return { ok: false, reason: `the recording could not be searched (${msg(err)})` }
+    }
+    if (!hit.ok) return { ok: false, reason: `the page was not found in the recording (${hit.reason})` }
+    const { fromMs, toMs } = cutRange(frames, video.startedAt, 0)
+    try {
+      const r = await sc.render(run, {
+        ...tools,
+        video: file,
+        crop: { x: hit.x, y: hit.y, width: hit.width, height: hit.height },
+        fromMs,
+        toMs,
+        captions: videoCaptions(frames, video.startedAt),
+        clockStart: video.startedAt,
+        maxWidth,
+        fps: VIDEO_FPS,
+        out: path.join(sdir, 'cut'),
+      })
+      return { ok: true, ...r }
+    } catch (err) {
+      return { ok: false, reason: `the video could not be cut (${msg(err)})` }
+    }
+  }
+
+  /**
+   * Stops the screen recording, when it still runs, and deletes the raw recording and its
+   * log. Runs at the end of every finish, kept frames or not, success or failure.
+   */
+  async function dropVideo(id: string, video: VideoRecording): Promise<void> {
+    if (video.pid > 0 && video.pid !== process.pid && isAlive(video.pid)) await stopProcess(video.pid).catch(() => {})
+    const base = video.file.replace(/\.(mp4|mkv|webm)$/i, '')
+    for (const f of [video.file, video.log, `${base}.mp4`, `${base}.mkv`, `${base}.webm`]) await rm(f, { force: true }).catch(() => {})
+    await updateSession(id, (s) => {
+      s.video = null
+    }).catch(() => null)
+  }
+
   async function finish(o: FinishOptions = {}): Promise<Proof> {
     const opt = finishOptions(o)
     const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
     const before = await active()
     if (!before) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`, then snap frames.')
+    if (opt.fps !== null && before.video) {
+      throw new ProofError('invalid', 'This session records video, which keeps its own timing, so fps does not apply', 'Finish without --fps.')
+    }
     if (before.frames.length === 0 && !before.recorder) throw noFrames()
     if (await ffmpegMissing()) throw new ProofError('ffmpeg_missing', `ffmpeg (${ffmpegBin}) was not found`, installHint())
     // Stop the recorder first, so no frame lands while the GIF is built; then read the frames.
     await stopRecorder(before.id)
     const session = await readSession(before.id)
-    if (!session) throw new ProofError('no_session', 'The session ended before it could be finished')
-    if (session.frames.length === 0) throw noFrames()
-
-    const sdir = sessionDir(session.id)
-    const warnings: string[] = []
-    const frames = [...session.frames].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
-    const first = pngSize(await readFile(path.join(sdir, frames[0].file)).catch(() => new Uint8Array()))
-    if (!first) throw new ProofError('encode_failed', `The first frame (${frames[0].file}) is missing or not a PNG`)
-    const size = outputSize(first, opt.maxWidth)
-    const real = opt.fps === null
-
-    // Prepare every frame: one size, scaled to maxWidth, caption bar drawn. Real timing keeps
-    // a label up until the next one; fixed rate numbers its frames as before.
-    const sticky = stickyLabels(frames)
-    let captions = true
-    const prepare = async (f: Frame, i: number): Promise<RunResult> => {
-      const left = captionLeftText(real ? null : i + 1, real ? sticky[i] : f.label, size.width)
-      const base = `cap-${String(i + 1).padStart(3, '0')}`
-      const leftFile = left ? `${base}-left.txt` : null
-      const rightFile = `${base}-right.txt`
-      if (captions) {
-        if (leftFile) await writeFile(path.join(sdir, leftFile), left)
-        await writeFile(path.join(sdir, rightFile), clockText(f.at))
-      }
-      try {
-        const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile } : null })
-        return await run(ffmpegBin, args, { cwd: sdir, timeoutMs: 60_000 })
-      } finally {
-        if (leftFile) await rm(path.join(sdir, leftFile), { force: true })
-        await rm(path.join(sdir, rightFile), { force: true })
-      }
-    }
-    const failed = (res: RunResult, i: number) =>
-      new ProofError('encode_failed', `ffmpeg could not prepare ${frames[i].file}: ${stderrTail(res.stderr) || `exit code ${res.code}`}`)
-    // The first frame tells whether this ffmpeg can draw text at all.
-    let r0 = await prepare(frames[0], 0)
-    if (r0.code !== 0 && /drawtext/i.test(r0.stderr) && /(no such filter|not found|unknown filter)/i.test(r0.stderr)) {
-      captions = false
-      warnings.push(drawtextHint())
-      r0 = await prepare(frames[0], 0)
-    }
-    if (r0.code !== 0) throw failed(r0, 0)
-    const rest = await pool(frames.slice(1), 4, (f, i) => prepare(f, i + 1))
-    rest.forEach((r, i) => {
-      if (r.code !== 0) throw failed(r, i + 1)
-    })
-
-    const createdAt = now()
-    const { id, copy } = await target(o.out, createdAt)
-    const palette = 'palette.png'
-    const partial = path.join(dir, `.${id}.gif.partial`)
-    let durationMs: number
-    let p1: RunResult
-    let p2: () => Promise<RunResult>
-    if (!real) {
-      const fps = opt.fps as number
-      durationMs = Math.round(((frames.length - 1) * 1000) / fps + finalDelayCs(fps) * 10)
-      p1 = await run(ffmpegBin, paletteArgs({ fps, palette }), { cwd: sdir, timeoutMs: 300_000 })
-      p2 = () => run(ffmpegBin, gifArgs({ fps, palette, output: partial }), { cwd: sdir, timeoutMs: 300_000 })
-    } else {
-      const durations = frameDurations(frames, opt.maxHoldMs)
-      const { starts, total } = frameStarts(durations)
-      durationMs = total
-      const ats = frames.map((f) => f.at)
-      const drawCursor =
-        opt.cursor && frames.every((f) => f.source === 'browser') && session.pointer.some((e) => e.kind === 'click' || e.kind === 'input')
-      const plan = drawCursor ? cursorPlan(session.pointer, (t) => eventGifTime(t, ats, durations, starts), { ...size, total }) : null
-      const list = entries(durations, plan ? motionIntervals(plan) : [])
-      await writeFile(path.join(sdir, 'timeline.ffconcat'), concatList(list, (i) => preparedName(i + 1)))
-      const overlays: string[] = []
-      let body: string | null = null
-      if (plan) {
-        const cursor = cursorSprite(cursorHeight(size.width))
-        const rings = ringSprites(size.width)
-        await writeFile(path.join(sdir, 'cursor.png'), cursor.png)
-        overlays.push('cursor.png')
-        for (let k = 0; k < rings.pngs.length; k++) {
-          await writeFile(path.join(sdir, `ring-${k}.png`), rings.pngs[k])
-          overlays.push(`ring-${k}.png`)
-        }
-        body = overlayScript(plan, { cursorTip: cursor.tip, ringCenter: rings.center })
-      }
-      const paletteInput = 1 + overlays.length
-      const scripts = body ? { palette: 'palette.filter', gif: 'gif.filter' } : null
-      if (scripts) {
-        await writeFile(path.join(sdir, scripts.palette), realScript(body, 'palette', paletteInput))
-        await writeFile(path.join(sdir, scripts.gif), realScript(body, 'gif', paletteInput))
-      }
-      const lastCs = list[list.length - 1].duration / 10
-      const input = { list: 'timeline.ffconcat', overlays }
-      p1 = await run(ffmpegBin, realPaletteArgs({ ...input, script: scripts?.palette ?? null, palette }), { cwd: sdir, timeoutMs: 300_000 })
-      p2 = () => run(ffmpegBin, realGifArgs({ ...input, script: scripts?.gif ?? null, palette, output: partial, finalDelayCs: lastCs }), { cwd: sdir, timeoutMs: 300_000 })
-    }
-    if (p1.code !== 0) throw new ProofError('encode_failed', `ffmpeg palette pass failed: ${stderrTail(p1.stderr) || `exit code ${p1.code}`}`)
-    const r2 = await p2()
-    if (r2.code !== 0 || !(await exists(partial))) {
-      await rm(partial, { force: true })
-      throw new ProofError('encode_failed', `ffmpeg GIF pass failed: ${stderrTail(r2.stderr) || `exit code ${r2.code}`}`)
-    }
-    const gif = path.join(dir, `${id}.gif`)
-    // An explicit name replaces an older proof of that name.
-    const old = await readJson<Sidecar>(path.join(dir, `${id}.json`))
-    if (old?.copy && path.resolve(root, old.copy) !== copy) await rm(path.resolve(root, old.copy), { force: true })
-    await rename(partial, gif)
-
-    let embedPath = toPosix(path.relative(root, gif))
-    let copyRel: string | null = null
-    if (copy) {
-      await mkdir(path.dirname(copy), { recursive: true })
-      await copyFile(gif, copy)
-      copyRel = toPosix(path.relative(root, copy))
-      embedPath = copyRel
-    }
-    const prepared = pngSize(await readFile(path.join(sdir, preparedName(1))).catch(() => new Uint8Array())) ?? size
-    const sidecar: Sidecar = {
-      version: 1,
-      id,
-      createdAt,
-      embedPath,
-      copy: copyRel,
-      worktree: root,
-      branch: session.branch,
-      frameCount: frames.length,
-      fps: opt.fps ?? 0,
-      durationMs,
-      width: prepared.width,
-      height: prepared.height,
-      labels: frames.map((f) => f.label).filter((l): l is string => !!l),
-      sessionId: session.id,
-    }
-    await writeJsonAtomic(path.join(dir, `${id}.json`), sidecar)
-
-    // Cleanup never takes the GIF or sidecar with it. keepFrames keeps the captured frames.
+    const video = session?.video ?? before.video
     try {
-      if ((await activeId()) === session.id) await rm(activeFile, { force: true })
-      if (!o.keepFrames) await rm(sdir, { recursive: true, force: true })
-      else {
-        for (const name of await readdir(sdir)) {
-          if (!/^frame-\d+\.png$/.test(name) && name !== 'session.json') await rm(path.join(sdir, name), { force: true, recursive: true })
+      if (!session) throw new ProofError('no_session', 'The session ended before it could be finished')
+      if (session.frames.length === 0) throw noFrames()
+      return await build(session, video)
+    } finally {
+      // The raw recording can show more than the page: it goes in every case.
+      if (video) await dropVideo(before.id, video)
+    }
+
+    async function build(session: Session, video: VideoRecording | null): Promise<Proof> {
+      const sdir = sessionDir(session.id)
+      const warnings: string[] = []
+      const frames = [...session.frames].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
+      const first = pngSize(await readFile(path.join(sdir, frames[0].file)).catch(() => new Uint8Array()))
+      if (!first) throw new ProofError('encode_failed', `The first frame (${frames[0].file}) is missing or not a PNG`)
+      const size = outputSize(first, opt.maxWidth)
+      const real = opt.fps === null
+
+      const cut = video ? await cutVideo(video, frames, sdir, opt.maxWidth) : null
+      if (cut && !cut.ok) warnings.push(`Video was dropped, so the GIF is built from the stills: ${cut.reason}.`)
+      if (cut?.ok) warnings.push(...cut.warnings)
+
+      const createdAt = now()
+      const { id, copy } = await target(o.out, createdAt)
+      const partial = path.join(dir, `.${id}.gif.partial`)
+      const partialMp4 = path.join(dir, `.${id}.mp4.partial`)
+      let durationMs: number
+      let width: number
+      let height: number
+      let frameCount = frames.length
+      let fps = opt.fps ?? 0
+      if (cut?.ok) {
+        await rename(cut.gif.path, partial)
+        await rename(cut.mp4.path, partialMp4)
+        durationMs = cut.gif.durationMs
+        width = cut.gif.width
+        height = cut.gif.height
+        frameCount = cut.gif.frames ?? frames.length
+        fps = cut.gif.fps
+      } else {
+        const r = await stillsGif(session, frames, sdir, size, real, partial, warnings)
+        durationMs = r.durationMs
+        const prepared = pngSize(await readFile(path.join(sdir, preparedName(1))).catch(() => new Uint8Array())) ?? size
+        width = prepared.width
+        height = prepared.height
+      }
+
+      const gif = path.join(dir, `${id}.gif`)
+      const mp4 = path.join(dir, `${id}.mp4`)
+      const mp4CopyOf = (gifCopy: string) => gifCopy.replace(/\.gif$/i, '.mp4')
+      // An explicit name replaces an older proof of that name, its video and copies included.
+      const old = await readJson<Sidecar>(path.join(dir, `${id}.json`))
+      if (old?.copy && path.resolve(root, old.copy) !== copy) await rm(path.resolve(root, old.copy), { force: true })
+      if (old?.video?.copy && (!cut?.ok || !copy || path.resolve(root, old.video.copy) !== mp4CopyOf(copy))) await rm(path.resolve(root, old.video.copy), { force: true })
+      await rename(partial, gif)
+      if (cut?.ok) await rename(partialMp4, mp4)
+      else await rm(mp4, { force: true })
+
+      let embedPath = toPosix(path.relative(root, gif))
+      let copyRel: string | null = null
+      let videoCopyRel: string | null = null
+      if (copy) {
+        await mkdir(path.dirname(copy), { recursive: true })
+        await copyFile(gif, copy)
+        copyRel = toPosix(path.relative(root, copy))
+        embedPath = copyRel
+        if (cut?.ok) {
+          await copyFile(mp4, mp4CopyOf(copy))
+          videoCopyRel = toPosix(path.relative(root, mp4CopyOf(copy)))
         }
       }
-    } catch {}
-    const proof = await toProof(sidecar)
-    if (!proof) throw new ProofError('encode_failed', `The GIF vanished after writing: ${gif}`)
-    if (proof.bytes > GIF_WARN_BYTES) {
-      warnings.push(
-        `The GIF is ${(proof.bytes / 1024 / 1024).toFixed(1)} MB, over GitHub's 10 MB image limit. Finish with a smaller --max-width, a shorter --max-hold, or record less.`
-      )
+      const sidecar: Sidecar = {
+        version: 1,
+        id,
+        createdAt,
+        embedPath,
+        copy: copyRel,
+        worktree: root,
+        branch: session.branch,
+        frameCount,
+        fps,
+        durationMs,
+        width,
+        height,
+        labels: frames.map((f) => f.label).filter((l): l is string => !!l),
+        sessionId: session.id,
+        video: cut?.ok
+          ? { file: `${id}.mp4`, copy: videoCopyRel, fps: cut.mp4.fps, durationMs: cut.mp4.durationMs, width: cut.mp4.width, height: cut.mp4.height }
+          : null,
+      }
+      await writeJsonAtomic(path.join(dir, `${id}.json`), sidecar)
+
+      // Cleanup never takes the GIF or sidecar with it. keepFrames keeps the captured frames.
+      try {
+        if ((await activeId()) === session.id) await rm(activeFile, { force: true })
+        if (!o.keepFrames) await rm(sdir, { recursive: true, force: true })
+        else {
+          for (const name of await readdir(sdir)) {
+            if (!/^frame-\d+\.png$/.test(name) && name !== 'session.json') await rm(path.join(sdir, name), { force: true, recursive: true })
+          }
+        }
+      } catch {}
+      const proof = await toProof(sidecar)
+      if (!proof) throw new ProofError('encode_failed', `The GIF vanished after writing: ${gif}`)
+      if (proof.bytes > GIF_WARN_BYTES && !warnings.some((w) => w.includes('10 MB'))) {
+        warnings.push(
+          `The GIF is ${(proof.bytes / 1024 / 1024).toFixed(1)} MB, over GitHub's 10 MB image limit. Finish with a smaller --max-width, a shorter --max-hold, or record less.`
+        )
+      }
+      return warnings.length ? { ...proof, warnings } : proof
     }
-    return warnings.length ? { ...proof, warnings } : proof
+
+    /** The GIF from the still frames, written to `partial`, as before video existed. */
+    async function stillsGif(
+      session: Session,
+      frames: Frame[],
+      sdir: string,
+      size: { width: number; height: number },
+      real: boolean,
+      partial: string,
+      warnings: string[]
+    ): Promise<{ durationMs: number }> {
+      // Prepare every frame: one size, scaled to maxWidth, caption bar drawn. Real timing keeps
+      // a label up until the next one; fixed rate numbers its frames as before.
+      const sticky = stickyLabels(frames)
+      let captions = true
+      const prepare = async (f: Frame, i: number): Promise<RunResult> => {
+        const left = captionLeftText(real ? null : i + 1, real ? sticky[i] : f.label, size.width)
+        const base = `cap-${String(i + 1).padStart(3, '0')}`
+        const leftFile = left ? `${base}-left.txt` : null
+        const rightFile = `${base}-right.txt`
+        if (captions) {
+          if (leftFile) await writeFile(path.join(sdir, leftFile), left)
+          await writeFile(path.join(sdir, rightFile), clockText(f.at))
+        }
+        try {
+          const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile } : null })
+          return await run(ffmpegBin, args, { cwd: sdir, timeoutMs: 60_000 })
+        } finally {
+          if (leftFile) await rm(path.join(sdir, leftFile), { force: true })
+          await rm(path.join(sdir, rightFile), { force: true })
+        }
+      }
+      const failed = (res: RunResult, i: number) =>
+        new ProofError('encode_failed', `ffmpeg could not prepare ${frames[i].file}: ${stderrTail(res.stderr) || `exit code ${res.code}`}`)
+      // The first frame tells whether this ffmpeg can draw text at all.
+      let r0 = await prepare(frames[0], 0)
+      if (r0.code !== 0 && /drawtext/i.test(r0.stderr) && /(no such filter|not found|unknown filter)/i.test(r0.stderr)) {
+        captions = false
+        warnings.push(drawtextHint())
+        r0 = await prepare(frames[0], 0)
+      }
+      if (r0.code !== 0) throw failed(r0, 0)
+      const rest = await pool(frames.slice(1), 4, (f, i) => prepare(f, i + 1))
+      rest.forEach((r, i) => {
+        if (r.code !== 0) throw failed(r, i + 1)
+      })
+
+      const palette = 'palette.png'
+      let durationMs: number
+      let p1: RunResult
+      let p2: () => Promise<RunResult>
+      if (!real) {
+        const fps = opt.fps as number
+        durationMs = Math.round(((frames.length - 1) * 1000) / fps + finalDelayCs(fps) * 10)
+        p1 = await run(ffmpegBin, paletteArgs({ fps, palette }), { cwd: sdir, timeoutMs: 300_000 })
+        p2 = () => run(ffmpegBin, gifArgs({ fps, palette, output: partial }), { cwd: sdir, timeoutMs: 300_000 })
+      } else {
+        const durations = frameDurations(frames, opt.maxHoldMs)
+        const { starts, total } = frameStarts(durations)
+        durationMs = total
+        const ats = frames.map((f) => f.at)
+        const drawCursor =
+          opt.cursor && frames.every((f) => f.source === 'browser') && session.pointer.some((e) => e.kind === 'click' || e.kind === 'input')
+        const plan = drawCursor ? cursorPlan(session.pointer, (t) => eventGifTime(t, ats, durations, starts), { ...size, total }) : null
+        const list = entries(durations, plan ? motionIntervals(plan) : [])
+        await writeFile(path.join(sdir, 'timeline.ffconcat'), concatList(list, (i) => preparedName(i + 1)))
+        const overlays: string[] = []
+        let body: string | null = null
+        if (plan) {
+          const cursor = cursorSprite(cursorHeight(size.width))
+          const rings = ringSprites(size.width)
+          await writeFile(path.join(sdir, 'cursor.png'), cursor.png)
+          overlays.push('cursor.png')
+          for (let k = 0; k < rings.pngs.length; k++) {
+            await writeFile(path.join(sdir, `ring-${k}.png`), rings.pngs[k])
+            overlays.push(`ring-${k}.png`)
+          }
+          body = overlayScript(plan, { cursorTip: cursor.tip, ringCenter: rings.center })
+        }
+        const paletteInput = 1 + overlays.length
+        const scripts = body ? { palette: 'palette.filter', gif: 'gif.filter' } : null
+        if (scripts) {
+          await writeFile(path.join(sdir, scripts.palette), realScript(body, 'palette', paletteInput))
+          await writeFile(path.join(sdir, scripts.gif), realScript(body, 'gif', paletteInput))
+        }
+        const lastCs = list[list.length - 1].duration / 10
+        const input = { list: 'timeline.ffconcat', overlays }
+        p1 = await run(ffmpegBin, realPaletteArgs({ ...input, script: scripts?.palette ?? null, palette }), { cwd: sdir, timeoutMs: 300_000 })
+        p2 = () => run(ffmpegBin, realGifArgs({ ...input, script: scripts?.gif ?? null, palette, output: partial, finalDelayCs: lastCs }), { cwd: sdir, timeoutMs: 300_000 })
+      }
+      if (p1.code !== 0) throw new ProofError('encode_failed', `ffmpeg palette pass failed: ${stderrTail(p1.stderr) || `exit code ${p1.code}`}`)
+      const r2 = await p2()
+      if (r2.code !== 0 || !(await exists(partial))) {
+        await rm(partial, { force: true })
+        throw new ProofError('encode_failed', `ffmpeg GIF pass failed: ${stderrTail(r2.stderr) || `exit code ${r2.code}`}`)
+      }
+      return { durationMs }
+    }
   }
 
   async function cancel(): Promise<void> {
     const id = await activeId()
     await stopRecorder(id)
+    await killVideo(id)
     await dropActive(id)
   }
 
@@ -919,6 +1164,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const s = await readJson<Sidecar>(side)
     if (!s && !(await exists(gif))) throw new ProofError('not_found', `No proof named ${pid}`, 'See `orca-gif-proof list`.')
     if (s?.copy) await rm(path.resolve(root, s.copy), { force: true })
+    if (s?.video?.copy) await rm(path.resolve(root, s.video.copy), { force: true })
+    await rm(path.join(dir, `${pid}.mp4`), { force: true })
     await rm(gif, { force: true })
     await rm(side, { force: true })
   }
