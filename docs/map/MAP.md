@@ -1,0 +1,41 @@
+# Map: orca-agent-gif-proof MVP
+
+Local-markdown wayfinder map (no GitHub tracker: the owner asked to keep this local).
+Tickets live in `tickets/`. A ticket is closed when it has a `## Resolution`.
+The owner was asleep, so the orchestrating agent resolved every ticket itself from Orca's
+docs and code and recorded why.
+
+## Destination
+
+A working, tested Orca plugin `orca-agent-gif-proof`, merged to local `main`: agents record
+GIF proofs with `orca-gif-proof start | snap | finish`, and a "GIF Proofs" sidebar panel in
+Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of itself.
+
+## Notes
+
+- Ground truth is Orca 1.4.288's own plugin docs: `orca skills get orca-plugin-authoring`
+  and its `--reference references/<file>.md` pages (manifest, host-api, events, recipes,
+  components, workflow, testing). Where the owner's brief differs from them, the docs win
+  and the gap is recorded in [GAPS.md](GAPS.md).
+- Execution is carried in this map (the brief asks for a built MVP, not only decisions).
+- Skills used: wayfinder, codebase-design, ux-engine (intent discovery, review),
+  writing-for-agents.
+- Keep it local: no GitHub repo, no push, no publish.
+
+## Decisions so far
+
+- [Manifest format and execution profile](tickets/01-manifest-format.md): manifest v2,
+  `trusted-worker`, `pluginApi: 1`, `engines.orca >=1.4.248`.
+- [Capabilities](tickets/02-capabilities.md): `workspace:read`, `workspace:write`,
+  `agent:read`; local commands and files need no capability in a trusted worker.
+- [Skill delivery](tickets/03-skill-delivery.md): `contributes.skills` is reserved, so the
+  plugin ships `skills/gif-proof/` and installs it on request (`orca-gif-proof install-skill`).
+- [Capture sources](tickets/04-capture-sources.md): `orca screenshot` (browser tab), then
+  `orca plugin shot --window` (Orca window), or `--file`; `orca computer` cannot screenshot
+  on Linux.
+- [Module layout](tickets/05-module-layout.md): one deep `ProofStore` module shared by the
+  CLI and the worker, with command execution injected.
+- [Storage layout](tickets/06-storage-layout.md): `.orca/gif-proofs/` in the worktree,
+  self-ignoring, one JSON sidecar per GIF.
+- [Approving the dev load](tickets/07-approval.md): the agent passes Orca's own fingerprint
+  to `orca plugin dev load --approve`, for exactly the access the brief names.
