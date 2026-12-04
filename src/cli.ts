@@ -2,10 +2,12 @@
 // the work happens in the proof store.
 
 import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { CaptureSource, Proof, Run, Session } from './core/types.ts'
+import type { CaptureSource, Proof, ProofStoreOptions, Run, Session } from './core/types.ts'
 import { createProofStore, ProofError, proofMarkdown, realRun, resolveRoot } from './core/proof-store.ts'
+import { recordLoop, type RecordExit, type RecordLoopOptions } from './core/recorder.ts'
 
 export type CliIo = {
   stdout: (text: string) => void
@@ -14,14 +16,19 @@ export type CliIo = {
   env: Record<string, string | undefined>
   run: Run
   now: () => number
+  /** Recorder seams for tests: how to spawn, probe and stop it. */
+  storeOptions?: Pick<ProofStoreOptions, 'spawnRecorder' | 'isAlive' | 'stopProcess'>
+  /** Seams for the hidden `record` command's loop. */
+  recordOptions?: Pick<RecordLoopOptions, 'sleep' | 'signal' | 'tick' | 'now'>
 }
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const USAGE = `orca-gif-proof: record a GIF proof of your work, one captioned frame per step.
+const USAGE = `orca-gif-proof: record a GIF proof of your work, as captioned frames.
 
 Usage:
-  orca-gif-proof start   [--worktree <sel>] [--force] [--json]
+  orca-gif-proof start   [--manual] [--interval <seconds>] [--source auto|browser|window]
+                         [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
   orca-gif-proof snap    [--label "<text>"] [--source auto|browser|window|file] [--file <image>]
                          [--no-caption] [--worktree <sel>] [--json]
   orca-gif-proof finish  [--fps <n>] [--out <name.gif>] [--keep-frames] [--worktree <sel>] [--json]
@@ -33,8 +40,12 @@ Usage:
   orca-gif-proof install-skill [--scope worktree|user] [--worktree <sel>] [--json]
   orca-gif-proof --help | --version
 
-Typical run: start, then one snap per step ("snap --label 'Opened settings'"), then finish
-and paste the Markdown line it prints into your summary.
+Typical run: start, do your work, finish, and paste the Markdown line finish prints into
+your summary. start launches a background recorder that captures the Orca browser tab (or
+the Orca window) every second and keeps a frame only when the picture visibly changed.
+snap --label "<text>" adds a labelled frame at a moment that matters. start --manual records
+frames only on snap. The recorder stops by itself after --max-frames (120) or --max-seconds
+(600), and when the session is finished or cancelled.
 
 --worktree takes an Orca selector (active, current, path:<dir>, branch:<name>); without it the
 proof goes to the git worktree of the current directory. Proofs live in .orca/gif-proofs/.
@@ -43,7 +54,8 @@ Exit codes: 0 ok, 1 failure, 2 bad usage, 3 ffmpeg missing.`
 type Spec = { flags: string[]; values: string[]; positional: number }
 const COMMON = { flags: ['json'], values: ['worktree'] }
 const SPECS: Record<string, Spec> = {
-  start: { flags: ['force'], values: [], positional: 0 },
+  start: { flags: ['force', 'manual'], values: ['interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
+  record: { flags: [], values: ['session', 'root'], positional: 0 },
   snap: { flags: ['no-caption'], values: ['label', 'source', 'file'], positional: 0 },
   finish: { flags: ['keep-frames'], values: ['fps', 'out'], positional: 0 },
   status: { flags: [], values: [], positional: 0 },
@@ -112,7 +124,7 @@ function defaultIo(): CliIo {
 
 function frameLine(f: Session['frames'][number], i: number): string {
   const n = String(i + 1).padStart(2, '0')
-  return `  ${n}  ${f.label ?? '(no label)'}  [${f.source}${f.captioned ? '' : ', no caption'}]`
+  return `  ${n}  ${f.label ?? '(no label)'}  [${f.auto ? 'auto, ' : ''}${f.source}${f.captioned ? '' : ', no caption'}]`
 }
 
 function kb(bytes: number): string {
@@ -158,14 +170,25 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
   try {
     const a = parse(cmd, rest)
     const orcaBin = io.env.ORCA_CLI_COMMAND || 'orca'
-    const root = await resolveRoot({ cwd: io.cwd, worktree: a.values.get('worktree'), run: io.run, orcaBin })
+    const rootFlag = a.values.get('root')
+    const root = rootFlag ? path.resolve(rootFlag) : await resolveRoot({ cwd: io.cwd, worktree: a.values.get('worktree'), run: io.run, orcaBin })
     const store = createProofStore({
       root,
       run: io.run,
       now: io.now,
       orcaBin,
       ffmpegBin: io.env.ORCA_GIF_PROOF_FFMPEG || 'ffmpeg',
+      ...io.storeOptions,
     })
+    const num = (name: string, min: number, integer = false): number | undefined => {
+      const text = a.values.get(name)
+      if (text === undefined) return undefined
+      const v = Number(text)
+      if (text.trim() === '' || !Number.isFinite(v) || v < min || (integer && !Number.isInteger(v))) {
+        throw new UsageError(`--${name} must be ${integer ? 'a whole number' : 'a number'} of at least ${min}, got ${text}`)
+      }
+      return v
+    }
     const ok = (result: unknown, human: string): number => {
       if (json) out(JSON.stringify({ ok: true, result }))
       else out(human)
@@ -174,8 +197,37 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
 
     switch (cmd) {
       case 'start': {
-        const s = await store.start({ force: a.flags.has('force') })
-        return ok(s, `Recording ${s.id} in ${root}.\nNext: orca-gif-proof snap --label "<what this step shows>"  (once per step), then orca-gif-proof finish`)
+        const manual = a.flags.has('manual')
+        const source = a.values.get('source')
+        if (source && !['auto', 'browser', 'window'].includes(source)) throw new UsageError(`--source must be auto, browser or window, got ${source}`)
+        const interval = num('interval', 0.25)
+        const maxFrames = num('max-frames', 1, true)
+        const maxSeconds = num('max-seconds', 1)
+        if (manual && (source || interval !== undefined || maxFrames !== undefined || maxSeconds !== undefined)) {
+          throw new UsageError('--manual takes no recorder options (--interval, --source, --max-frames, --max-seconds)')
+        }
+        const s = await store.start({
+          force: a.flags.has('force'),
+          auto: !manual,
+          intervalMs: interval === undefined ? undefined : Math.round(interval * 1000),
+          source: source as CaptureSource | undefined,
+          maxFrames,
+          maxSeconds,
+        })
+        if (manual) {
+          return ok(s, `Recording ${s.id} in ${root}, manual: frames only on snap.\nNext: orca-gif-proof snap --label "<what this step shows>" once per step, then orca-gif-proof finish`)
+        }
+        const r = s.recorder
+        if (!r) {
+          return ok(s, `Recording ${s.id} in ${root}, but the recorder process is not running, so frames come only from snap.\nNext: orca-gif-proof snap --label "<what this step shows>", then orca-gif-proof finish`)
+        }
+        const every = `every ${r.intervalMs / 1000} s from ${r.source === 'auto' ? 'the Orca browser tab, else the Orca window' : `the ${r.source}`}`
+        return ok(
+          s,
+          `Recording ${s.id} in ${root}: capturing ${every}, keeping a frame whenever the picture changes.\n` +
+            `Just do your work. At a key moment, orca-gif-proof snap --label "<what it shows>" adds a labelled frame.\n` +
+            `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
+        )
       }
       case 'snap': {
         const source = a.values.get('source')
@@ -212,10 +264,40 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const s = await store.active()
         if (!s) return ok(null, 'No session is recording.\nStart one: orca-gif-proof start')
         const lines = s.frames.map(frameLine)
+        const rec = s.recorder
+          ? `Recorder running (pid ${s.recorder.pid}, every ${s.recorder.intervalMs / 1000} s, ${s.recorder.source}).`
+          : s.recorderStopped
+            ? `Recorder stopped: ${s.recorderStopped.reason}.`
+            : 'No recorder: frames only on snap.'
         return ok(
           s,
-          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}.\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
+          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
         )
+      }
+      case 'record': {
+        const sessionId = a.values.get('session')
+        if (!sessionId) throw new UsageError('record needs --session <id>')
+        const stored = JSON.parse(await readFile(path.join(store.dir, sessionId, 'session.json'), 'utf8').catch(() => 'null')) as Session | null
+        if (!stored) return fail('no_session', `No session ${sessionId}`, undefined, 1)
+        const r = stored.recorder
+        const settings = { intervalMs: r?.intervalMs ?? 1000, source: r?.source ?? 'auto', maxFrames: r?.maxFrames ?? 120, maxSeconds: r?.maxSeconds ?? 600 }
+        const ctrl = new AbortController()
+        const stop = () => ctrl.abort()
+        const own = !io.recordOptions?.signal
+        if (own) {
+          process.on('SIGTERM', stop)
+          process.on('SIGINT', stop)
+        }
+        let exit: RecordExit
+        try {
+          exit = await recordLoop({ store, sessionId, settings, signal: ctrl.signal, ...io.recordOptions })
+        } finally {
+          if (own) {
+            process.off('SIGTERM', stop)
+            process.off('SIGINT', stop)
+          }
+        }
+        return ok(exit, `Recorder stopped (${exit.reason}${exit.detail ? `: ${exit.detail}` : ''}) after ${exit.ticks} ticks, ${exit.kept} frames kept.`)
       }
       case 'list': {
         const proofs = await store.list()

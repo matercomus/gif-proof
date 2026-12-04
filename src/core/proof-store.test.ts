@@ -73,7 +73,7 @@ test('snap numbers frames frame-001, frame-002 … and records them', async () =
     const r2 = await t.store.snap({ file: a })
     const r3 = await t.store.snap({ source: 'file', file: a, label: '  Third\nstep ' })
     assert.deepEqual([r1, r2, r3].map((r) => r.frame.file), ['frame-001.png', 'frame-002.png', 'frame-003.png'])
-    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, source: 'file', captioned: true })
+    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, source: 'file', captioned: true, auto: false })
     assert.equal(r2.frame.label, null)
     const s = await t.store.active()
     assert.equal(s?.frames.length, 3)
@@ -205,7 +205,9 @@ test('auto: falls back to window when the browser has no tab', async () => {
     const orca = t.of('orca').map((c) => c.args)
     assert.equal(orca[0][0], 'screenshot')
     const sdir = path.join(t.store.dir, r.session.id)
-    assert.deepEqual(orca[1], ['plugin', 'shot', 'local.agent-gif-proof', '--window', '--out', path.join(sdir, 'raw-001.png'), '--json'])
+    assert.deepEqual(orca[1].slice(0, 5), ['plugin', 'shot', 'local.agent-gif-proof', '--window', '--out'])
+    assert.match(orca[1][5], new RegExp(`^${sdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/tick-[0-9a-f]+\\.png$`))
+    assert.equal(orca[1][6], '--json')
   } finally {
     await t.cleanup()
   }

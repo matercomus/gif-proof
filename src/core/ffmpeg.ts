@@ -146,3 +146,40 @@ export function drawtextHint(platform: string = process.platform): string {
 export function stderrTail(stderr: string, lines = 3): string {
   return stderr.trim().split(/\r?\n/).filter(Boolean).slice(-lines).join(' | ')
 }
+
+// ------------------------------------------------------------- change detection
+
+/** Size of the greyscale signature a capture is reduced to for change detection. */
+export const SIG_WIDTH = 96
+export const SIG_HEIGHT = 54
+
+/** Reduces an image to SIG_WIDTH x SIG_HEIGHT 8-bit grey, area-averaged, as raw bytes. */
+export function signatureArgs(input: string, output: string): string[] {
+  return [
+    '-hide_banner', '-loglevel', 'error', '-y', '-i', input,
+    '-vf', `scale=${SIG_WIDTH}:${SIG_HEIGHT}:flags=area,format=gray`,
+    '-frames:v', '1', '-f', 'rawvideo', output,
+  ]
+}
+
+/**
+ * A cell (one signature pixel, about 10x15 page pixels on a 971x827 browser viewport) counts as
+ * changed when its average grey moved by more than CELL_DELTA levels; a frame is kept when at
+ * least MIN_CELLS cells changed. Measured on real `orca screenshot` captures of a sign-in page:
+ * idle with a blinking caret and a CSS spinner 0-3 cells; one typed character 4; a typed word
+ * 6-9; a toast 54; a navigation 4500+.
+ */
+export const CELL_DELTA = 6
+export const MIN_CELLS = 5
+
+export function changedCells(a: Uint8Array, b: Uint8Array): number {
+  if (a.length !== b.length) return Number.POSITIVE_INFINITY
+  let n = 0
+  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > CELL_DELTA) n++
+  return n
+}
+
+/** Whether a new signature differs visibly from the last kept one (`null`: nothing kept yet). */
+export function visiblyChanged(last: Uint8Array | null, next: Uint8Array): boolean {
+  return last === null || changedCells(last, next) >= MIN_CELLS
+}

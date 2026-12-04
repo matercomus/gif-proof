@@ -51,6 +51,8 @@ export type Session = {
   frames: Frame[]
   /** Non-null only while the recorder process is alive: the session captures on its own. */
   recorder: Recorder | null
+  /** Why the recorder stopped on its own (a limit, or captures kept failing); absent while it runs. */
+  recorderStopped?: { reason: string; at: number }
 }
 
 export type Proof = {

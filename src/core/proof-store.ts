@@ -2,8 +2,9 @@
 // The file system under `<root>/.orca/gif-proofs/` is the only state; every method re-reads
 // it, so the CLI and the worker never disagree. `run` is the one seam (real or fake).
 
-import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { execFile, spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { createHash, randomBytes } from 'node:crypto'
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
@@ -15,6 +16,8 @@ import type {
   ProofErrorCode,
   ProofStore,
   ProofStoreOptions,
+  Recorder,
+  AutoSnapResult,
   Run,
   RunResult,
   Session,
@@ -33,7 +36,11 @@ import {
   normalizeArgs,
   paletteArgs,
   pngSize,
+  SIG_HEIGHT,
+  SIG_WIDTH,
+  signatureArgs,
   stderrTail,
+  visiblyChanged,
 } from './ffmpeg.ts'
 import { captureBrowser, captureFile, captureWindow, type CaptureEnv, type CaptureOutcome } from './capture.ts'
 
@@ -182,6 +189,66 @@ type Sidecar = {
 
 const toPosix = (p: string) => p.split(path.sep).join('/')
 
+// ---------------------------------------------------------------- recorder process
+
+/** The CLI shim the default recorder runs. */
+export const BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'orca-gif-proof')
+
+/** Spawns `orca-gif-proof record` detached, so it outlives the CLI call and the Orca worker. */
+export function defaultSpawnRecorder(session: Session, root: string): number {
+  const child = spawn(process.execPath, [BIN_PATH, 'record', '--session', session.id, '--root', root], {
+    cwd: root,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: process.env,
+  })
+  child.unref()
+  if (!child.pid) throw new Error('the recorder process did not start')
+  return child.pid
+}
+
+export function defaultIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/** SIGTERM, wait up to `graceMs` for the process to exit, then SIGKILL. */
+export async function defaultStopProcess(pid: number, isAlive: (pid: number) => boolean = defaultIsAlive, graceMs = 5000): Promise<void> {
+  const signal = (sig: NodeJS.Signals) => {
+    try {
+      process.kill(pid, sig)
+    } catch {}
+  }
+  const waitGone = async (ms: number) => {
+    const end = Date.now() + ms
+    while (isAlive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 50))
+    return !isAlive(pid)
+  }
+  signal('SIGTERM')
+  if (await waitGone(graceMs)) return
+  signal('SIGKILL')
+  await waitGone(1000)
+}
+
+/** The recorder notes why it stopped on its own, for `status` and the panel. */
+export async function markRecorderStopped(dir: string, sessionId: string, reason: string, at: number): Promise<void> {
+  const sdir = path.join(dir, sessionId)
+  const file = path.join(sdir, 'session.json')
+  if (!(await exists(sdir))) return
+  await withLock(sdir, async () => {
+    const s = await readJson<Session>(file)
+    if (!s) return
+    s.recorder = null
+    s.recorderStopped = { reason, at }
+    await writeJsonAtomic(file, s)
+  })
+}
+
 // ---------------------------------------------------------------- the store
 
 export function createProofStore(opts: ProofStoreOptions): ProofStore {
@@ -193,6 +260,9 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
   const orcaBin = opts.orcaBin ?? defaultOrcaBin()
   const gitBin = opts.gitBin ?? 'git'
   const pluginKey = opts.pluginKey ?? 'local.agent-gif-proof'
+  const isAlive = opts.isAlive ?? defaultIsAlive
+  const stopProcess = opts.stopProcess ?? ((pid: number) => defaultStopProcess(pid, isAlive))
+  const spawnRecorder = opts.spawnRecorder ?? ((session: Session) => defaultSpawnRecorder(session, root))
   const activeFile = path.join(dir, 'active.json')
   const sessionDir = (id: string) => path.join(dir, id)
   const sessionFile = (id: string) => path.join(dir, id, 'session.json')
@@ -208,11 +278,44 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     return a && typeof a.sessionId === 'string' && NAME_RE.test(a.sessionId) ? a.sessionId : null
   }
 
+  /** session.json as stored: `recorder` is whatever was last written, alive or not. */
+  async function readSession(id: string): Promise<Session | null> {
+    const s = await readJson<Session>(sessionFile(id))
+    if (!s || !Array.isArray(s.frames)) return null
+    return { ...s, frames: s.frames.map((f) => ({ ...f, auto: f.auto === true })), recorder: s.recorder ?? null }
+  }
+
+  /** The stored session with `recorder` cleared unless its process is alive. */
+  function live(s: Session): Session {
+    const r = s.recorder
+    return { ...s, recorder: r && r.pid > 0 && isAlive(r.pid) ? r : null }
+  }
+
   async function active(): Promise<Session | null> {
     const id = await activeId()
     if (!id) return null
-    const s = await readJson<Session>(sessionFile(id))
-    return s && Array.isArray(s.frames) ? s : null
+    const s = await readSession(id)
+    return s ? live(s) : null
+  }
+
+  /** Changes session.json under the session lock; null when the session is gone. */
+  async function updateSession(id: string, fn: (s: Session) => void): Promise<Session | null> {
+    if (!(await exists(sessionDir(id)))) return null
+    return withLock(sessionDir(id), async () => {
+      const s = await readSession(id)
+      if (!s) return null
+      fn(s)
+      await writeJsonAtomic(sessionFile(id), s)
+      return s
+    })
+  }
+
+  /** Stops a session's recorder, when one runs, and waits for it to exit. */
+  async function stopRecorder(id: string | null): Promise<void> {
+    if (!id) return
+    const s = await readSession(id)
+    const pid = s?.recorder?.pid
+    if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
   }
 
   async function dropActive(id: string | null): Promise<void> {
@@ -226,7 +329,20 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     return res.code === 0 && b && b !== 'HEAD' ? b : null
   }
 
+  function recorderSettings(o: StartOptions): Omit<Recorder, 'pid' | 'startedAt'> {
+    const intervalMs = o.intervalMs ?? 1000
+    const source = o.source ?? 'auto'
+    const maxFrames = o.maxFrames ?? 120
+    const maxSeconds = o.maxSeconds ?? 600
+    if (!Number.isFinite(intervalMs) || intervalMs < 250) throw new ProofError('invalid', `The interval must be at least 250 ms, got ${intervalMs}`)
+    if (!['auto', 'browser', 'window'].includes(source)) throw new ProofError('invalid', `The recorder source must be auto, browser or window, got ${source}`)
+    if (!Number.isInteger(maxFrames) || maxFrames < 1) throw new ProofError('invalid', `maxFrames must be a whole number above 0, got ${maxFrames}`)
+    if (!Number.isFinite(maxSeconds) || maxSeconds <= 0) throw new ProofError('invalid', `maxSeconds must be above 0, got ${maxSeconds}`)
+    return { intervalMs, source, maxFrames, maxSeconds }
+  }
+
   async function start(o: StartOptions = {}): Promise<Session> {
+    const settings = o.auto ? recorderSettings(o) : null
     const current = await active()
     if (current && !o.force) {
       throw new ProofError(
@@ -236,7 +352,9 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
       )
     }
     await ensureDir()
-    await dropActive(current?.id ?? (await activeId()))
+    const oldId = current?.id ?? (await activeId())
+    await stopRecorder(oldId)
+    await dropActive(oldId)
     const startedAt = now()
     const session: Session = {
       id: `${stamp(startedAt)}-${randomBytes(3).toString('hex')}`,
@@ -244,11 +362,26 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
       worktree: root,
       branch: await branch(),
       frames: [],
+      recorder: null,
     }
     await mkdir(sessionDir(session.id))
     await writeJsonAtomic(sessionFile(session.id), session)
     await writeJsonAtomic(activeFile, { sessionId: session.id })
-    return session
+    if (!settings) return session
+    // The settings go in first (pid 0), so the recorder can read them as soon as it runs.
+    session.recorder = { pid: 0, startedAt, ...settings }
+    await writeJsonAtomic(sessionFile(session.id), session)
+    let pid: number
+    try {
+      pid = spawnRecorder(session, settings)
+    } catch (err) {
+      await dropActive(session.id)
+      throw new ProofError('invalid', `Could not start the recorder: ${(err as Error).message}`)
+    }
+    const updated = await updateSession(session.id, (s) => {
+      s.recorder = { pid, startedAt, ...settings }
+    })
+    return live(updated ?? session)
   }
 
   async function ffmpegMissing(): Promise<boolean> {
@@ -284,6 +417,23 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     }
   }
 
+  /** Captures into `dest`; `auto` tries the browser, then the window. Throws on failure. */
+  async function captureAny(source: CaptureSource, dest: string, file: string | undefined): Promise<Exclude<CaptureSource, 'auto'>> {
+    if (source === 'auto') {
+      const b = await captureFrom('browser', dest, undefined)
+      if (b.ok) return 'browser'
+      const w = await captureFrom('window', dest, undefined)
+      if (w.ok) return 'window'
+      throw new ProofError('capture_failed', `No frame captured. Browser: ${b.reason}. Window: ${w.reason}.`, 'Save a screenshot yourself and pass it with --file <image>.')
+    }
+    const r = await captureFrom(source, dest, file)
+    if (!r.ok) {
+      if (r.code === 'ffmpeg_missing') throw new ProofError('ffmpeg_missing', r.reason, installHint())
+      throw new ProofError('capture_failed', `No frame captured from ${source}: ${r.reason}`, 'Save a screenshot yourself and pass it with --file <image>.')
+    }
+    return source
+  }
+
   /** Draws the caption bar into `out`; null when done, else a warning. */
   async function caption(sdir: string, raw: string, out: string, step: number, label: string | null, at: number): Promise<string | null> {
     const size = pngSize(await readFile(path.join(sdir, raw)))
@@ -305,15 +455,113 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     }
   }
 
+  /**
+   * The change signature of a captured PNG: its size (8 bytes) and a SIG_WIDTH x SIG_HEIGHT
+   * grey thumbnail from ffmpeg; without ffmpeg, a SHA-256 of the file (exact match only).
+   */
+  async function signature(sdir: string, png: string): Promise<Uint8Array | null> {
+    const bytes = await readFile(path.join(sdir, png)).catch(() => null)
+    if (!bytes) return null
+    const size = pngSize(bytes)
+    const head = Buffer.alloc(8)
+    head.writeUInt32BE(size?.width ?? 0, 0)
+    head.writeUInt32BE(size?.height ?? 0, 4)
+    const sigFile = `${png}.sig`
+    try {
+      const res = await run(ffmpegBin, signatureArgs(png, sigFile), { cwd: sdir, timeoutMs: 30_000 })
+      const thumb = res.code === 0 ? await readFile(path.join(sdir, sigFile)).catch(() => null) : null
+      if (thumb && thumb.length === SIG_WIDTH * SIG_HEIGHT) return Buffer.concat([Buffer.from('G'), head, thumb])
+    } finally {
+      await rm(path.join(sdir, sigFile), { force: true })
+    }
+    return Buffer.concat([Buffer.from('H'), head, createHash('sha256').update(bytes).digest()])
+  }
+
+  function changed(last: Uint8Array | null, next: Uint8Array): boolean {
+    if (!last) return true
+    // Different kinds (thumbnail vs hash) or sizes: always a change.
+    if (last[0] !== next[0] || last.length !== next.length || Buffer.compare(Buffer.from(last.subarray(0, 9)), Buffer.from(next.subarray(0, 9))) !== 0) return true
+    if (next[0] === 'H'.charCodeAt(0)) return Buffer.compare(Buffer.from(last), Buffer.from(next)) !== 0
+    return visiblyChanged(last.subarray(9), next.subarray(9))
+  }
+
+  const lastSigFile = (sdir: string) => path.join(sdir, 'last.sig')
+  const lastPageFile = (sdir: string) => path.join(sdir, 'page.json')
+
+  /** The worktree's current browser tab URL and title, via `orca tab current`; null on failure. */
+  async function currentPage(): Promise<{ url: string; title: string } | null> {
+    const res = await run(orcaBin, ['tab', 'current', '--worktree', `path:${root}`, '--json'], { cwd: root, timeoutMs: 10_000 })
+    try {
+      const tab = JSON.parse(res.stdout)?.result?.tab
+      if (tab && typeof tab.url === 'string') return { url: tab.url, title: typeof tab.title === 'string' ? tab.title : '' }
+    } catch {}
+    return null
+  }
+
+  /**
+   * Turns the captured `tmp` (inside the session folder) into the next numbered frame: reserves
+   * the number, captions it, records it in session.json and remembers its signature.
+   */
+  async function keep(
+    sid: string,
+    tmp: string,
+    k: { label: string | null; source: Exclude<CaptureSource, 'auto'>; caption: boolean; auto: boolean; sig: Uint8Array | null; page: { url: string; title: string } | null }
+  ): Promise<{ session: Session; frame: Frame; warnings: string[] }> {
+    const sdir = sessionDir(sid)
+    const warnings: string[] = []
+    // Reserve the next number: the highest frame recorded or on disk, plus one.
+    const n = await withLock(sdir, async () => {
+      const s = await readSession(sid)
+      const names = await readdir(sdir).catch(() => [] as string[])
+      const nums = [...(s?.frames ?? []).map((f) => f.file), ...names]
+        .map((f) => /^(?:frame|raw)-(\d+)\.png$/.exec(f)?.[1])
+        .filter((x): x is string => !!x)
+        .map(Number)
+      const next = Math.max(0, ...nums) + 1
+      await rename(path.join(sdir, tmp), path.join(sdir, `raw-${String(next).padStart(3, '0')}.png`))
+      return next
+    })
+    const raw = `raw-${String(n).padStart(3, '0')}.png`
+    const out = frameName(n)
+    const rawPath = path.join(sdir, raw)
+    try {
+      const at = now()
+      let captioned = false
+      if (k.caption) {
+        const warning = await caption(sdir, raw, out, n, k.label, at)
+        if (warning) warnings.push(warning)
+        else captioned = true
+      }
+      if (captioned) await rm(rawPath, { force: true })
+      else await rename(rawPath, path.join(sdir, out))
+
+      const frame: Frame = { file: out, label: k.label, at, source: k.source, captioned, auto: k.auto }
+      const updated = await updateSession(sid, (s) => {
+        s.frames = [...s.frames.filter((f) => f.file !== out), frame].sort((a, b) => a.file.localeCompare(b.file))
+      })
+      if (!updated) {
+        await rm(path.join(sdir, out), { force: true })
+        throw new ProofError('no_session', 'The session ended while the frame was captured')
+      }
+      if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => {})
+      if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
+      return { session: live(updated), frame, warnings }
+    } catch (err) {
+      await rm(rawPath, { force: true })
+      throw err
+    }
+  }
+
+  const tickName = () => `tick-${randomBytes(4).toString('hex')}.png`
+
   async function snap(o: SnapOptions = {}): Promise<SnapResult> {
-    let source: CaptureSource = o.source ?? (o.file ? 'file' : 'auto')
+    const source: CaptureSource = o.source ?? (o.file ? 'file' : 'auto')
     if (o.file && source !== 'file') throw new ProofError('invalid', `--file cannot be used with source ${source}`)
     if (source === 'file' && !o.file) throw new ProofError('invalid', 'source file needs a file to copy', 'Pass --file <image>.')
     if (!['auto', 'browser', 'window', 'file'].includes(source)) throw new ProofError('invalid', `Unknown source ${source}`, 'Use auto, browser, window or file.')
     const file = o.file ? path.resolve(root, o.file) : undefined
     if (file && !(await exists(file))) throw new ProofError('invalid', `No such file: ${file}`)
     const label = o.label?.replace(/\s+/g, ' ').trim().slice(0, 200) || null
-    const warnings: string[] = []
 
     let session = await active()
     if (!session) {
@@ -322,71 +570,43 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     }
     const sid = session.id
     const sdir = sessionDir(sid)
-
-    // Reserve the next number: the highest frame recorded or on disk, plus one.
-    const n = await withLock(sdir, async () => {
-      const s = await readJson<Session>(sessionFile(sid))
-      const names = await readdir(sdir).catch(() => [] as string[])
-      const nums = [...(s?.frames ?? []).map((f) => f.file), ...names]
-        .map((f) => /^(?:frame|raw)-(\d+)\.png$/.exec(f)?.[1])
-        .filter((x): x is string => !!x)
-        .map(Number)
-      const next = Math.max(0, ...nums) + 1
-      await writeFile(path.join(sdir, `raw-${String(next).padStart(3, '0')}.png`), '', { flag: 'wx' })
-      return next
-    })
-    const raw = `raw-${String(n).padStart(3, '0')}.png`
-    const out = frameName(n)
-    const rawPath = path.join(sdir, raw)
-
+    const tmp = tickName()
     try {
-      let used: Exclude<CaptureSource, 'auto'>
-      if (source === 'auto') {
-        const b = await captureFrom('browser', rawPath, undefined)
-        if (b.ok) used = 'browser'
-        else {
-          const w = await captureFrom('window', rawPath, undefined)
-          if (!w.ok) {
-            throw new ProofError(
-              'capture_failed',
-              `No frame captured. Browser: ${b.reason}. Window: ${w.reason}.`,
-              'Save a screenshot yourself and pass it with --file <image>.'
-            )
-          }
-          used = 'window'
-        }
-      } else {
-        used = source
-        const r = await captureFrom(source, rawPath, file)
-        if (!r.ok) {
-          if (r.code === 'ffmpeg_missing') throw new ProofError('ffmpeg_missing', r.reason, installHint())
-          throw new ProofError('capture_failed', `No frame captured from ${source}: ${r.reason}`, 'Save a screenshot yourself and pass it with --file <image>.')
+      const used = await captureAny(source, path.join(sdir, tmp), file)
+      // Remember what this frame looks like, so the recorder does not take it again.
+      const sig = session.recorder ? await signature(sdir, tmp) : null
+      const page = session.recorder && used === 'browser' ? await currentPage() : null
+      return await keep(sid, tmp, { label, source: used, caption: o.caption !== false, auto: false, sig, page })
+    } finally {
+      await rm(path.join(sdir, tmp), { force: true })
+    }
+  }
+
+  async function autoSnap(o: { source?: CaptureSource } = {}): Promise<AutoSnapResult> {
+    const id = await activeId()
+    const stored = id ? await readSession(id) : null
+    if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
+    const source = o.source ?? stored.recorder?.source ?? 'auto'
+    if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
+    const sdir = sessionDir(id)
+    const tmp = tickName()
+    try {
+      const used = await captureAny(source, path.join(sdir, tmp), undefined)
+      const sig = await signature(sdir, tmp)
+      const last = await readFile(lastSigFile(sdir)).catch(() => null)
+      if (sig && !changed(last, sig)) return { session: live(stored), frame: null, warnings: [] }
+      let label: string | null = null
+      let page: { url: string; title: string } | null = null
+      if (used === 'browser') {
+        page = await currentPage()
+        const prev = await readJson<{ url?: string; title?: string }>(lastPageFile(sdir))
+        if (page && (!prev || prev.url !== page.url || prev.title !== page.title)) {
+          label = page.title.replace(/\s+/g, ' ').trim().slice(0, 200) || null
         }
       }
-      source = used
-
-      const at = now()
-      let captioned = false
-      if (o.caption !== false) {
-        const warning = await caption(sdir, raw, out, n, label, at)
-        if (warning) warnings.push(warning)
-        else captioned = true
-      }
-      if (captioned) await rm(rawPath, { force: true })
-      else await rename(rawPath, path.join(sdir, out))
-
-      const frame: Frame = { file: out, label, at, source: used, captioned }
-      const updated = await withLock(sdir, async () => {
-        const s = await readJson<Session>(sessionFile(sid))
-        if (!s) throw new ProofError('no_session', 'The session ended while the frame was captured')
-        s.frames = [...s.frames.filter((f) => f.file !== out), frame].sort((a, b) => a.file.localeCompare(b.file))
-        await writeJsonAtomic(sessionFile(sid), s)
-        return s
-      })
-      return { session: updated, frame, warnings }
-    } catch (err) {
-      await rm(rawPath, { force: true })
-      throw err
+      return await keep(id, tmp, { label, source: used, caption: true, auto: true, sig, page })
+    } finally {
+      await rm(path.join(sdir, tmp), { force: true })
     }
   }
 
@@ -451,10 +671,16 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     if (typeof fps !== 'number' || !Number.isFinite(fps) || fps < 0.1 || fps > 30) {
       throw new ProofError('invalid', `fps must be between 0.1 and 30, got ${fps}`)
     }
-    const session = await active()
-    if (!session) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`, then snap frames.')
-    if (session.frames.length === 0) throw new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
+    const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
+    const before = await active()
+    if (!before) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`, then snap frames.')
+    if (before.frames.length === 0 && !before.recorder) throw noFrames()
     if (await ffmpegMissing()) throw new ProofError('ffmpeg_missing', `ffmpeg (${ffmpegBin}) was not found`, installHint())
+    // Stop the recorder first, so no frame lands while the GIF is built; then read the frames.
+    await stopRecorder(before.id)
+    const session = await readSession(before.id)
+    if (!session) throw new ProofError('no_session', 'The session ended before it could be finished')
+    if (session.frames.length === 0) throw noFrames()
 
     const sdir = sessionDir(session.id)
     const frames = [...session.frames].sort((a, b) => a.file.localeCompare(b.file))
@@ -532,7 +758,9 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
   }
 
   async function cancel(): Promise<void> {
-    await dropActive(await activeId())
+    const id = await activeId()
+    await stopRecorder(id)
+    await dropActive(id)
   }
 
   async function remove(id: string): Promise<void> {
@@ -547,5 +775,5 @@ export function createProofStore(opts: ProofStoreOptions): ProofStore {
     await rm(side, { force: true })
   }
 
-  return { root, dir, preflight, start, snap, finish, cancel, active, list, remove }
+  return { root, dir, preflight, start, snap, autoSnap, finish, cancel, active, list, remove }
 }

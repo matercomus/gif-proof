@@ -14,7 +14,7 @@ async function cli(fake: FakeOptions = {}) {
   const io = (): Partial<CliIo> & { out: string[]; err: string[] } => {
     const out: string[] = []
     const err: string[] = []
-    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: {}, run: f.run, now: () => T0 }
+    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: {}, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {} } }
   }
   const call = async (...argv: string[]) => {
     const i = io()
@@ -112,7 +112,11 @@ test('start, snap, status, finish, list, remove with --json shapes', async () =>
 test('human output says what to do next', async () => {
   const t = await cli()
   try {
-    assert.match((await t.call('start')).out, /Next: orca-gif-proof snap --label/)
+    const started = await t.call('start')
+    assert.match(started.out, /capturing every 1 s/)
+    assert.match(started.out, /Just do your work/)
+    assert.match(started.out, /snap --label/)
+    assert.match(started.out, /orca-gif-proof finish/)
     await writeFile(path.join(t.root, 'a.png'), pngBytes(640, 480))
     assert.match((await t.call('snap', '--file', 'a.png', '--label', 'Step')).out, /Frame 1 captured from file: Step/)
     const fin = await t.call('finish')
@@ -207,6 +211,42 @@ test('install-skill: bad scope is a usage error', async () => {
   const t = await cli()
   try {
     assert.equal((await t.call('install-skill', '--scope', 'galaxy')).code, 2)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('start: automatic by default, --manual, recorder options, status, record', async () => {
+  const t = await cli({ browserImage: () => pngBytes(64, 48), page: () => null })
+  try {
+    const auto = await t.json('start', '--interval', '0.5', '--source', 'browser', '--max-frames', '7', '--max-seconds', '30')
+    assert.equal(auto.code, 0)
+    assert.deepEqual({ ...auto.body.result.recorder, startedAt: 0 }, { pid: 4242, startedAt: 0, intervalMs: 500, source: 'browser', maxFrames: 7, maxSeconds: 30 })
+    const st = await t.call('status')
+    assert.match(st.out, /0 frames\. Recorder running \(pid 4242, every 0\.5 s, browser\)\./)
+
+    for (const bad of [['--interval', '0.1'], ['--interval', 'x'], ['--max-frames', '0'], ['--max-frames', '1.5'], ['--max-seconds', '-1'], ['--source', 'camera'], ['--manual', '--interval', '2']]) {
+      assert.equal((await t.call('start', '--force', ...bad)).code, 2, bad.join(' '))
+    }
+
+    const manual = await t.call('start', '--force', '--manual')
+    assert.equal(manual.code, 0)
+    assert.match(manual.out, /snap/)
+    assert.match((await t.call('status')).out, /No recorder: frames only on snap\./)
+
+    // The hidden record command runs the loop with injected timing until a limit.
+    const id = (await t.json('start', '--force', '--max-seconds', '3')).body.result.id
+    const out: string[] = []
+    let clock = T0
+    const r = await main(['record', '--session', id], {
+      stdout: (s) => out.push(s), stderr: () => {}, cwd: t.root, env: {}, run: t.run, now: () => T0,
+      storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {} },
+      recordOptions: { now: () => clock, sleep: async (ms) => { clock += ms }, signal: new AbortController().signal },
+    })
+    assert.equal(r, 0)
+    assert.match(out.join(''), /Recorder stopped \(max_seconds\) after 3 ticks, 1 frames kept\./)
+    assert.match((await t.call('status')).out, /Recorder stopped: reached 3 s\./)
+    assert.equal((await t.call('record', '--session', 'nope')).code, 1)
   } finally {
     await t.cleanup()
   }
