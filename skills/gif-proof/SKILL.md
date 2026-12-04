@@ -34,6 +34,7 @@ orca-gif-proof finish
 
 - By default, the worktree's active Orca browser tab. With no tab open, the Orca window.
 - `start --source window`: record the Orca window, for a terminal run or Orca's own UI.
+- `start --video`: also record real video at 30 frames a second. Use it when the claim is about motion: an animation, a transition, a hover or scroll effect. It records the Orca window, so it works only while the tab is visible on screen; when it is not, `start` says so and the proof is built from still frames.
 - `start --manual`: no recorder; frames only when you run `snap`.
 - `snap --file <image>`: add an image you made another way.
 
