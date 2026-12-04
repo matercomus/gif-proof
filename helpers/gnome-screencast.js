@@ -10,6 +10,10 @@
 //           readable when the process is killed).
 //   screen  org.gnome.Shell.Screencast: the whole screen, GNOME's own encoder (MP4 on GNOME 51).
 //
+//   Every mode takes [--bus <address>] [--runtime-dir <dir>]: Orca's plugin worker runs with a
+//   stripped environment, so the caller passes the session bus address and XDG_RUNTIME_DIR
+//   (which pipewiresrc needs to find PipeWire) instead of relying on inherited variables.
+//
 //   gjs -m gnome-screencast.js --check
 //       One JSON line: {"event":"check","window":{"supported","reason","encoder"},
 //       "screen":{"supported","reason"}}. Exit 0.
@@ -20,7 +24,8 @@
 //       flow, then stops on SIGTERM, SIGINT or SIGHUP, after --max-seconds, when --watch
 //       disappears, or when GNOME ends the stream. Stopping finalizes the file, prints
 //       {"event":"stopped","reason","ok","file","at","cpuMs"} and exits 0 (1 on failure).
-//       Failures before start print {"event":"error","message":...} and exit 1.
+//       Failures before start print {"event":"error","message":...} and exit 1; when GNOME
+//       refuses because the screen is locked the line also has "code":"locked".
 //
 // SIGKILL (measured on GNOME 51): nothing here runs, but the D-Bus connection closes with the
 // process and GNOME ends the recording itself; nothing keeps recording. screen: Shell finalized
@@ -45,10 +50,16 @@ function arg(name, fallback) {
   return i >= 0 && i + 1 < programArgs.length ? programArgs[i + 1] : fallback
 }
 
-function fail(message) {
-  emit({ event: 'error', message })
+function fail(message, code = undefined) {
+  emit({ event: 'error', message, ...(code ? { code } : {}) })
   System.exit(1)
 }
+
+// Before anything reads them (GStreamer's pipewiresrc reads XDG_RUNTIME_DIR).
+const runtimeDir = arg('--runtime-dir', null)
+if (runtimeDir && !GLib.getenv('XDG_RUNTIME_DIR')) GLib.setenv('XDG_RUNTIME_DIR', runtimeDir, true)
+const busAddress = arg('--bus', null)
+if (busAddress && !GLib.getenv('DBUS_SESSION_BUS_ADDRESS')) GLib.setenv('DBUS_SESSION_BUS_ADDRESS', busAddress, true)
 
 function cpuMs() {
   try {
@@ -62,7 +73,9 @@ function cpuMs() {
 
 let bus
 try {
-  bus = Gio.bus_get_sync(Gio.BusType.SESSION, null)
+  bus = busAddress
+    ? Gio.DBusConnection.new_for_address_sync(busAddress, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, null, null)
+    : Gio.bus_get_sync(Gio.BusType.SESSION, null)
 } catch (e) {
   const reason = `no D-Bus session bus: ${e.message}`
   if (programArgs.includes('--check')) {
@@ -80,6 +93,24 @@ function call(name, path, iface, method, params, replyType, timeoutMs = 15000) {
 function getProp(name, path, iface, prop) {
   const [v] = call(name, path, 'org.freedesktop.DBus.Properties', 'Get', new GLib.Variant('(ss)', [iface, prop]), '(v)', 5000)
   return v.recursiveUnpack()
+}
+
+const LOCKED = 'GNOME is not allowing screen recording right now, most likely because the screen is locked.'
+
+/** Whether GNOME's screen shield is up (the lock screen). */
+function screenLocked() {
+  try {
+    const [active] = call('org.gnome.ScreenSaver', '/org/gnome/ScreenSaver', 'org.gnome.ScreenSaver', 'GetActive', null, '(b)', 3000)
+    return active === true
+  } catch {
+    return false
+  }
+}
+
+/** Fails start with the plain lock reason when that is why GNOME said no, else with `message`. */
+function refuse(message) {
+  if (/inhibit/i.test(message) || screenLocked()) fail(LOCKED, 'locked')
+  fail(message)
 }
 
 function screenCheck() {
@@ -185,9 +216,9 @@ async function startScreen() {
     const opts = { framerate: new GLib.Variant('i', fps), 'draw-cursor': new GLib.Variant('b', true) }
     ;[ok, used] = call(SHELL, SHELL_PATH, SHELL, 'Screencast', new GLib.Variant('(sa{sv})', [fileArg, opts]), '(bs)')
   } catch (e) {
-    fail(`Screencast failed: ${e.message}`)
+    refuse(`Screencast failed: ${e.message}`)
   }
-  if (!ok) fail('GNOME refused to start a screencast (is another recording running?)')
+  if (!ok) refuse('GNOME refused to start a screencast (is another recording running?)')
   used = used || fileArg
   finish = (done) => {
     try {
@@ -214,7 +245,7 @@ async function startWindow() {
     // No window-id: Mutter records the window that has focus right now.
     ;[stream] = call(MUTTER, session, `${MUTTER}.Session`, 'RecordWindow', new GLib.Variant('(a{sv})', [{ 'cursor-mode': new GLib.Variant('u', 1) }]), '(o)')
   } catch (e) {
-    fail(`Mutter would not record the focused window: ${e.message}`)
+    refuse(`Mutter would not record the focused window: ${e.message}`)
   }
   const stopSession = () => {
     try {

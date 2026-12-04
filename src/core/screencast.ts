@@ -22,6 +22,9 @@
 //       `orca screenshot` and it is located in the recording so far. A miss stops the
 //       recording, deletes it and throws `not_focused` ("Orca was not the focused window").
 //       The resolved handle then carries `located` (the hit) for the caller to reuse.
+//       Throws `locked` with a plain reason when GNOME refuses because the screen is locked.
+//       The helper gets the session bus and XDG_RUNTIME_DIR even when the parent lacks them
+//       (Orca's plugin worker has a stripped environment); see `helperEnv`.
 //
 //   stopScreencast(handle, deps?) -> { file, ok, reason, bytes, cpuMs }
 //       SIGTERM, waits for the helper to finalize the file and exit. Safe to call when the
@@ -62,7 +65,7 @@ import { BAR_COLOR, MUTED_COLOR, TEXT_COLOR, captionLayout, captionLeftText, clo
 export const HELPER_PATH = fileURLToPath(new URL('../../helpers/gnome-screencast.js', import.meta.url))
 
 export class ScreencastError extends Error {
-  code: 'start_failed' | 'start_timeout' | 'not_focused' | 'no_file' | 'invalid' | 'encode_failed'
+  code: 'start_failed' | 'start_timeout' | 'locked' | 'not_focused' | 'no_file' | 'invalid' | 'encode_failed'
   constructor(code: ScreencastError['code'], message: string) {
     super(message)
     this.name = 'ScreencastError'
@@ -80,25 +83,64 @@ export type ScreencastAvailability =
 
 type Check = { supported?: boolean; reason?: string | null; encoder?: string }
 
+type Env = Record<string, string | undefined>
+
+function currentUid(): number | null {
+  return typeof process.getuid === 'function' ? process.getuid() : null
+}
+
+/**
+ * Where the user's session bus and runtime folder are. Orca's plugin worker runs with a
+ * stripped environment (on GNOME 51 it lacked XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP and
+ * WAYLAND_DISPLAY), so missing values fall back to systemd's per-user defaults:
+ * `/run/user/<uid>` and `unix:path=/run/user/<uid>/bus`.
+ */
+export function sessionPaths(env: Env, uid: number | null = currentUid()): { runtimeDir: string | null; bus: string | null } {
+  const runtimeDir = env.XDG_RUNTIME_DIR || (uid === null ? null : `/run/user/${uid}`)
+  const bus = env.DBUS_SESSION_BUS_ADDRESS || (runtimeDir ? `unix:path=${runtimeDir}/bus` : null)
+  return { runtimeDir, bus }
+}
+
+/** The helper's environment: the parent's, plus the session bus and runtime folder it needs. */
+export function helperEnv(env: Env, uid: number | null = currentUid()): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) if (v !== undefined) out[k] = v
+  const { runtimeDir, bus } = sessionPaths(env, uid)
+  if (runtimeDir) out.XDG_RUNTIME_DIR = runtimeDir
+  if (bus) out.DBUS_SESSION_BUS_ADDRESS = bus
+  return out
+}
+
+function sessionArgs(env: Env, uid: number | null): string[] {
+  const { runtimeDir, bus } = sessionPaths(env, uid)
+  return [...(bus ? ['--bus', bus] : []), ...(runtimeDir ? ['--runtime-dir', runtimeDir] : [])]
+}
+
+/**
+ * Environment variables only rule out what they say plainly (another OS, an X11 session,
+ * another desktop). Unset variables decide nothing: the helper asks the session bus whether
+ * GNOME's recorders answer.
+ */
 export async function detectScreencast(
   run: Run,
-  o: { platform?: string; env?: Record<string, string | undefined>; gjsBin?: string; helper?: string } = {}
+  o: { platform?: string; env?: Env; uid?: number | null; gjsBin?: string; helper?: string } = {}
 ): Promise<ScreencastAvailability> {
   const platform = o.platform ?? process.platform
   const env = o.env ?? process.env
+  const uid = o.uid === undefined ? currentUid() : o.uid
   const gjs = o.gjsBin ?? 'gjs'
   const helper = o.helper ?? HELPER_PATH
   const names: Record<string, string> = { darwin: 'macOS', win32: 'Windows' }
   if (platform !== 'linux') return { ok: false, reason: `Video recording is built only for GNOME on Linux, and this is ${names[platform] ?? platform}.` }
   const session = (env.XDG_SESSION_TYPE ?? '').toLowerCase()
-  if (session !== 'wayland') {
-    return { ok: false, reason: session ? `This is a ${session === 'x11' ? 'X11' : session} session, and video recording is built only for GNOME on Wayland.` : 'No Wayland session was found (XDG_SESSION_TYPE is unset), and video recording is built only for GNOME on Wayland.' }
+  if (session && session !== 'wayland') {
+    return { ok: false, reason: `This is a ${session === 'x11' ? 'X11' : session} session, and video recording is built only for GNOME on Wayland.` }
   }
   const desktop = env.XDG_CURRENT_DESKTOP ?? ''
-  if (!desktop.split(':').some((d) => d.toUpperCase() === 'GNOME')) {
-    return { ok: false, reason: `The desktop is ${desktop || 'unknown'}, and video recording is built only for GNOME Shell.` }
+  if (desktop && !desktop.split(':').some((d) => d.toUpperCase() === 'GNOME')) {
+    return { ok: false, reason: `The desktop is ${desktop}, and video recording is built only for GNOME Shell.` }
   }
-  const res = await run(gjs, ['-m', helper, '--check'], { timeoutMs: 15_000 })
+  const res = await run(gjs, ['-m', helper, '--check', ...sessionArgs(env, uid)], { timeoutMs: 15_000 })
   if (res.code === 127) return { ok: false, reason: `gjs (${gjs}), which GNOME Shell's own recorder runs on, was not found.` }
   const check = lastEvent(res.stdout, 'check')
   if (!check) return { ok: false, reason: `The video recording check failed: ${stderrTail(res.stderr) || `exit code ${res.code}`}.` }
@@ -171,8 +213,11 @@ export type StartOptions = {
 }
 
 export type ScreencastDeps = {
-  /** Starts a process detached with stdout and stderr appended to `log`; answers its pid. */
-  spawn?: (cmd: string, args: string[], log: string) => number
+  /** Starts a process detached with stdout and stderr written to `log` (truncated first); answers its pid. */
+  spawn?: (cmd: string, args: string[], log: string, env: Record<string, string>) => number
+  /** The environment the helper is built from (default `process.env`) and the user id. */
+  env?: Env
+  uid?: number | null
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   isAlive?: (pid: number) => boolean
@@ -193,10 +238,11 @@ export interface CaptureBackend {
   stop(h: ScreencastHandle, d?: ScreencastDeps & { timeoutMs?: number }): Promise<StopResult>
 }
 
-function defaultSpawn(cmd: string, args: string[], log: string): number {
-  const fd = openSync(log, 'a')
+function defaultSpawn(cmd: string, args: string[], log: string, env: Record<string, string>): number {
+  // Truncate: a log left by an earlier run must not be read as this run's answer.
+  const fd = openSync(log, 'w')
   try {
-    const child = nodeSpawn(cmd, args, { detached: true, stdio: ['ignore', fd, fd] })
+    const child = nodeSpawn(cmd, args, { detached: true, stdio: ['ignore', fd, fd], env })
     child.on('error', () => {})
     child.unref()
     if (child.pid === undefined) throw new ScreencastError('start_failed', `could not start ${cmd}`)
@@ -226,15 +272,18 @@ function deps(d: ScreencastDeps = {}) {
     fileSize: d.fileSize ?? ((f: string) => stat(f).then((s) => s.size, () => null)),
     remove: d.remove ?? ((f: string) => rm(f, { force: true })),
     locate: d.locate ?? locate,
+    env: d.env ?? process.env,
+    uid: d.uid === undefined ? currentUid() : d.uid,
     gjsBin: d.gjsBin ?? 'gjs',
     helper: d.helper ?? HELPER_PATH,
   }
 }
 
-export function helperArgs(helper: string, o: { backend: BackendId; file: string; fps: number; maxSeconds: number; watchDir: string }): string[] {
+export function helperArgs(helper: string, o: { backend: BackendId; file: string; fps: number; maxSeconds: number; watchDir: string; env?: Env; uid?: number | null }): string[] {
   return [
     '-m', helper, '--backend', o.backend === 'gnome-window' ? 'window' : 'screen',
     '--file', o.file, '--fps', String(o.fps), '--max-seconds', String(o.maxSeconds), '--watch', o.watchDir,
+    ...(o.env ? sessionArgs(o.env, o.uid ?? null) : []),
   ]
 }
 
@@ -254,13 +303,15 @@ export function gnomeBackend(id: BackendId): CaptureBackend {
       const maxSeconds = Math.max(1, o.maxSeconds ?? 120)
       const log = o.log ?? `${file}.log`
       const timeoutMs = o.timeoutMs ?? 15_000
-      const pid = x.spawn(x.gjsBin, helperArgs(x.helper, { backend: id, file, fps, maxSeconds, watchDir: o.watchDir ?? path.dirname(file) }), log)
+      const args = helperArgs(x.helper, { backend: id, file, fps, maxSeconds, watchDir: o.watchDir ?? path.dirname(file), env: x.env, uid: x.uid })
+      const pid = x.spawn(x.gjsBin, args, log, helperEnv(x.env, x.uid))
       const deadline = x.now() + timeoutMs
       for (;;) {
         const text = await x.readText(log)
         const started = lastEvent(text, 'started')
         if (started) return { backend: id, pid, file: String(started.file), startedAt: Number(started.at), log }
         const failed = lastEvent(text, 'error')
+        if (failed?.code === 'locked') throw new ScreencastError('locked', String(failed.message))
         if (failed) throw new ScreencastError('start_failed', `video recording did not start: ${String(failed.message)}`)
         if (!x.isAlive(pid)) throw new ScreencastError('start_failed', `the recording helper exited before it started: ${tail(text)}`)
         if (x.now() >= deadline) {

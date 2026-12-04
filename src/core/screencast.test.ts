@@ -11,6 +11,7 @@ import {
   detectScreencast,
   gifArgs,
   helperArgs,
+  helperEnv,
   locate,
   matchStill,
   mp4Args,
@@ -19,6 +20,7 @@ import {
   renderSize,
   resample,
   scorePlacement,
+  sessionPaths,
   startScreencast,
   stopScreencast,
   verifyAt,
@@ -172,9 +174,9 @@ const checkLine = (window: object, screen: object) => ok(`(gjs:1): Gjs-WARNING n
 
 test('detectScreencast prefers the window recorder', async () => {
   const { run, calls } = fake(() => checkLine({ supported: true, encoder: 'openh264' }, { supported: true }))
-  const r = await detectScreencast(run, { platform: 'linux', env: gnomeEnv, helper: '/h.js' })
+  const r = await detectScreencast(run, { platform: 'linux', env: gnomeEnv, uid: 1000, helper: '/h.js' })
   assert.deepEqual(r, { ok: true, backend: 'gnome-window', fallback: 'gnome-screen', reason: 'Mutter can record the focused window (openh264).', gjs: 'gjs', helper: '/h.js' })
-  assert.deepEqual(calls[0].args, ['-m', '/h.js', '--check'])
+  assert.deepEqual(calls[0].args, ['-m', '/h.js', '--check', '--bus', 'unix:path=/run/user/1000/bus', '--runtime-dir', '/run/user/1000'])
 })
 
 test('detectScreencast falls back to the whole screen and says why', async () => {
@@ -213,9 +215,11 @@ function helperFake(o: { lines?: (args: string[]) => string[]; aliveFor?: number
   const killed: string[] = []
   const removed: string[] = []
   const spawned: string[][] = []
+  const envs: Record<string, string>[] = []
   const d = {
-    spawn: (cmd: string, args: string[], log: string) => {
+    spawn: (cmd: string, args: string[], log: string, env: Record<string, string>) => {
       spawned.push([cmd, ...args])
+      envs.push(env)
       logs.set(log, (o.lines?.(args) ?? []).join('\n'))
       return 4242
     },
@@ -234,16 +238,19 @@ function helperFake(o: { lines?: (args: string[]) => string[]; aliveFor?: number
       removed.push(f)
     },
   }
-  return { d, logs, killed, removed, spawned, setAlive: (v: boolean) => (alive = v) }
+  return { d, logs, killed, removed, spawned, envs, setAlive: (v: boolean) => (alive = v) }
 }
 
 const started = (file: string, at = 5000) => JSON.stringify({ event: 'started', file, at })
 
 test('startScreencast spawns the helper and resolves with the real file and start time', async () => {
   const f = helperFake({ lines: (a) => [started(`${a[a.indexOf('--file') + 1]}.mkv`)] })
-  const h = await startScreencast({ backend: 'gnome-window', file: '/s/rec.mp4', fps: 30, maxSeconds: 60 }, { ...f.d, helper: '/h.js' })
+  const h = await startScreencast({ backend: 'gnome-window', file: '/s/rec.mp4', fps: 30, maxSeconds: 60 }, { ...f.d, helper: '/h.js', env: {}, uid: 1000 })
   assert.deepEqual(h, { backend: 'gnome-window', pid: 4242, file: '/s/rec.mkv', startedAt: 5000, log: '/s/rec.log' })
-  assert.deepEqual(f.spawned[0], ['gjs', ...helperArgs('/h.js', { backend: 'gnome-window', file: '/s/rec', fps: 30, maxSeconds: 60, watchDir: '/s' })])
+  assert.deepEqual(f.spawned[0], [
+    'gjs', '-m', '/h.js', '--backend', 'window', '--file', '/s/rec', '--fps', '30', '--max-seconds', '60', '--watch', '/s',
+    '--bus', 'unix:path=/run/user/1000/bus', '--runtime-dir', '/run/user/1000',
+  ])
   assert.deepEqual(helperArgs('/h.js', { backend: 'gnome-screen', file: '/a', fps: 30, maxSeconds: 5, watchDir: '/w' }), ['-m', '/h.js', '--backend', 'screen', '--file', '/a', '--fps', '30', '--max-seconds', '5', '--watch', '/w'])
 })
 
@@ -424,4 +431,41 @@ test('renderScreencast writes the MP4 then the GIF from it, with captions from f
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+// ------------------------------------------------------------------ stripped environments
+
+test('sessionPaths: the environment wins, else systemd per-user defaults', () => {
+  assert.deepEqual(sessionPaths({}, 1000), { runtimeDir: '/run/user/1000', bus: 'unix:path=/run/user/1000/bus' })
+  assert.deepEqual(sessionPaths({ XDG_RUNTIME_DIR: '/rt' }, 1000), { runtimeDir: '/rt', bus: 'unix:path=/rt/bus' })
+  assert.deepEqual(sessionPaths({ DBUS_SESSION_BUS_ADDRESS: 'unix:path=/b' }, null), { runtimeDir: null, bus: 'unix:path=/b' })
+  assert.deepEqual(sessionPaths({}, null), { runtimeDir: null, bus: null })
+})
+
+test('detectScreencast asks the session bus when every variable is unset', async () => {
+  const { run, calls } = fake(() => checkLine({ supported: true, encoder: 'openh264' }, { supported: true }))
+  const r = await detectScreencast(run, { platform: 'linux', env: {}, uid: 1000, helper: '/h.js' })
+  assert.equal(r.ok && r.backend, 'gnome-window')
+  assert.deepEqual(calls[0].args, ['-m', '/h.js', '--check', '--bus', 'unix:path=/run/user/1000/bus', '--runtime-dir', '/run/user/1000'])
+  const silent = fake(() => checkLine({ supported: false, reason: "Mutter's ScreenCast service did not answer: no bus" }, { supported: false, reason: "GNOME Shell's Screencast service did not answer: no bus" })).run
+  const miss = await detectScreencast(silent, { platform: 'linux', env: {}, uid: 1000 })
+  assert.equal(miss.ok, false)
+  assert.match(miss.reason, /did not answer/)
+})
+
+test('the helper gets the bus and runtime folder the parent lacks, and keeps the rest', async () => {
+  assert.deepEqual(helperEnv({ HOME: '/home/u', PATH: '/usr/bin', EMPTY: undefined }, 1000), {
+    HOME: '/home/u', PATH: '/usr/bin', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+  })
+  const kept = helperEnv({ XDG_RUNTIME_DIR: '/rt', DBUS_SESSION_BUS_ADDRESS: 'unix:abstract=/x' }, 1000)
+  assert.deepEqual([kept.XDG_RUNTIME_DIR, kept.DBUS_SESSION_BUS_ADDRESS], ['/rt', 'unix:abstract=/x'])
+  const f = helperFake({ lines: () => [started('/s/r.mkv')] })
+  await startScreencast({ backend: 'gnome-window', file: '/s/r' }, { ...f.d, env: { HOME: '/home/u' }, uid: 1000 })
+  assert.deepEqual(f.envs[0], { HOME: '/home/u', XDG_RUNTIME_DIR: '/run/user/1000', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' })
+})
+
+test('startScreencast turns the lock refusal into a plain locked error', async () => {
+  const msg = 'GNOME is not allowing screen recording right now, most likely because the screen is locked.'
+  const f = helperFake({ lines: () => [JSON.stringify({ event: 'error', code: 'locked', message: msg })] })
+  await assert.rejects(startScreencast({ backend: 'gnome-window', file: '/s/r' }, { ...f.d, env: {}, uid: 1000 }), (e: ScreencastError) => e.code === 'locked' && e.message === msg)
 })
