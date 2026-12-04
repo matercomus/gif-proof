@@ -52,7 +52,26 @@ export type Session = {
   /** Non-null only while the recorder process is alive: the session captures on its own. */
   recorder: Recorder | null
   /** Why the recorder stopped on its own (a limit, or captures kept failing); absent while it runs. */
-  recorderStopped?: { reason: string; at: number }
+  recorderStopped?: { code: RecorderStopCode; reason: string; at: number }
+  /**
+   * What the pointer did on the recorded page, oldest first. The recorder fills it for
+   * browser captures; `finish` draws a cursor and click marks from it. Empty when the
+   * page could not be read (window captures, a page that blocks scripts).
+   */
+  pointer: PointerEvent[]
+}
+/** `stopped` is a signal from outside; the other three are the recorder giving up by itself. */
+export type RecorderStopCode = 'max_frames' | 'max_seconds' | 'capture_failed' | 'stopped'
+export type PointerEvent = {
+  /** `click` is a press, `input` is typing into a field (x, y are the field's centre). */
+  kind: 'move' | 'click' | 'input' | 'scroll'
+  /** CSS pixels in the page viewport: the same space as a browser frame's pixels. */
+  x: number
+  y: number
+  /** ms since epoch, same clock as `Frame.at`. */
+  at: number
+  /** Viewport size when it happened, to scale onto a frame of another size. */
+  viewport: { width: number; height: number }
 }
 
 export type Proof = {
@@ -68,7 +87,10 @@ export type Proof = {
   worktreeName: string
   branch: string | null
   frameCount: number
+  /** The fixed rate when `finish` was given one; 0 for real timing. */
   fps: number
+  /** How long the GIF plays, in ms. */
+  durationMs: number
   width: number
   height: number
   bytes: number
@@ -109,7 +131,7 @@ export type StartOptions = {
    * the worker pass true unless asked for a manual session.
    */
   auto?: boolean
-  /** Recorder settings. Defaults: 1000 ms (minimum 250), `auto`, 120 frames, 600 s. */
+  /** Recorder settings. Defaults: 250 ms (minimum 100), `auto`, 600 frames, 600 s. */
   intervalMs?: number
   source?: CaptureSource
   maxFrames?: number
@@ -133,8 +155,18 @@ export type SnapResult = { session: Session; frame: Frame; warnings: string[] }
 export type AutoSnapResult = { session: Session; frame: Frame | null; warnings: string[] }
 
 export type FinishOptions = {
-  /** Frames per second, 0.1 to 30. Default 2. */
+  /**
+   * Fixed frames per second, 0.1 to 30: every frame is shown equally long, no cursor.
+   * Absent (the default): real timing. Each frame is shown as long as it was on screen,
+   * idle stretches are cut to `maxHoldMs`, and the cursor is drawn from `Session.pointer`.
+   */
   fps?: number
+  /** Real timing only: the longest any frame is held. Default 1500. */
+  maxHoldMs?: number
+  /** Real timing only: draw the cursor and click marks. Default true. */
+  cursor?: boolean
+  /** Scale the GIF down to this width when frames are wider. Default 960. */
+  maxWidth?: number
   /**
    * GIF name inside `.orca/gif-proofs/` (`.gif` added when missing). A value with a folder
    * part also copies the GIF there, and `embedPath` then points at the copy.
