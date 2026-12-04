@@ -1,19 +1,22 @@
-import type { OrcaWorkerApi } from 'orca/worker'
-import { readFileSync } from 'node:fs'
-import { hello } from './core/hello.ts'
+// The plugin's worker: Orca calls the default export once when the worker starts.
+// The logic lives in worker-app.ts; this file only wires the real proof store. It is imported
+// lazily so a store that fails to load shows as an error in the panel instead of a dead worker.
+import { createWorker, findOrcaCli } from './worker-app.ts'
 
-export default function activate(orca: OrcaWorkerApi): void {
-  orca.log(hello())
-  orca.panels.handle('spike.gif', async () => {
-    const bytes = readFileSync('/tmp/claude-1000/-home-matt-orca-workspaces-orca-agent-gif-proof-penguin/8d7e6083-9016-4f1b-95cb-465debbff52c/scratchpad/spike.gif')
-    return { b64: bytes.toString('base64') }
-  })
-  orca.panels.handle('spike.ctx', async () => {
-    const ctx = await orca.host.call('workspace.readContext')
-    const list = await orca.host.call('workspace.list')
-    return { ctx, n: list.workspaces.length, match: list.workspaces.find((w) => w.id === ctx?.workspaceId) ?? null }
-  })
-  for (const id of ['proof.start', 'proof.snap', 'proof.finish']) orca.commands.register(id, () => `stub ${id}`)
-  orca.events.on('workspace.changed', () => {})
-  orca.events.on('agent.status.changed', () => {})
-}
+import { fileURLToPath } from 'node:url'
+
+// Orca starts workers without its CLI on PATH. The store's background recorder is a separate
+// process that inherits this environment and reads ORCA_CLI_COMMAND, so name the shim here;
+// without it every automatic capture fails with "command not found".
+const orcaCli = findOrcaCli()
+if (orcaCli) process.env.ORCA_CLI_COMMAND = orcaCli
+
+const worker = createWorker({
+  loadStore: () => import('./core/proof-store.ts'),
+  orcaBin: orcaCli ?? null,
+  // Development overrides (debug.config) survive the restarts that saves in this folder cause.
+  configFile: fileURLToPath(new URL('../.orca/dev-config.json', import.meta.url))
+})
+
+export default worker.activate
+export const deactivate = worker.deactivate

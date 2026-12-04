@@ -1,0 +1,446 @@
+// The worker against Orca's mock host and an in-memory proof store (GIF bytes on a temp disk).
+import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { Preflight, Proof, ProofStore, ProofStoreOptions, Session, StartOptions } from './core/types.ts'
+import type { PanelState } from './protocol.ts'
+import { CHUNK_BYTES, createWorker, type StoreModule } from './worker-app.ts'
+
+const WS = 'identity:wt2:local:aaa'
+const OTHER = 'identity:wt2:local:bbb'
+const REMOTE = 'identity:wt2:ssh:ccc'
+
+class FakeProofError extends Error {
+  code: string
+  hint?: string
+  constructor(code: string, message: string, hint?: string) {
+    super(message)
+    this.code = code
+    if (hint) this.hint = hint
+  }
+}
+
+type Fake = {
+  module: StoreModule
+  created: ProofStoreOptions[]
+  starts: StartOptions[]
+  proofs: Map<string, Proof[]>
+  sessions: Map<string, Session | null>
+  ffmpegOk: (opts: ProofStoreOptions) => boolean
+}
+
+function fakeStore(): Fake {
+  const fake: Fake = {
+    created: [],
+    starts: [],
+    proofs: new Map(),
+    sessions: new Map(),
+    ffmpegOk: (o) => !o.ffmpegBin || o.ffmpegBin === 'ffmpeg',
+    module: null as unknown as StoreModule
+  }
+  fake.module = {
+    proofMarkdown: (p) => `![GIF proof: ${p.labels[0] ?? p.id}](${p.embedPath})`,
+    createProofStore(opts) {
+      fake.created.push(opts)
+      const root = opts.root
+      const list = () => fake.proofs.get(root) ?? []
+      const missing = () =>
+        new FakeProofError('ffmpeg_missing', 'ffmpeg was not found', 'Install it: sudo dnf install ffmpeg')
+      const store: ProofStore = {
+        root,
+        dir: join(root, '.orca', 'gif-proofs'),
+        async preflight(): Promise<Preflight> {
+          const ok = fake.ffmpegOk(opts)
+          return {
+            ffmpeg: { ok, version: ok ? '7.0' : null, drawtext: ok, hint: ok ? null : 'Install it: sudo dnf install ffmpeg' },
+            orca: { ok: true }
+          }
+        },
+        async start(o = {}) {
+          if (fake.sessions.get(root)) throw new FakeProofError('session_active', 'A session is already recording')
+          fake.starts.push(o)
+          const recorder = o.auto
+            ? { pid: 4242, intervalMs: 1000, source: 'auto' as const, startedAt: 1, maxFrames: 120, maxSeconds: 600 }
+            : null
+          const s: Session = { id: 's1', startedAt: 1, worktree: root, branch: 'main', frames: [], recorder }
+          fake.sessions.set(root, s)
+          return s
+        },
+        async snap(o = {}) {
+          if (!fake.ffmpegOk(opts)) throw missing()
+          let s = fake.sessions.get(root) ?? null
+          if (!s) {
+            if (!o.autoStart) throw new FakeProofError('no_session', 'No session is recording')
+            s = await store.start()
+          }
+          const frame = {
+            file: `frame-${String(s.frames.length + 1).padStart(3, '0')}.png`,
+            label: o.label ?? null,
+            at: 2,
+            source: 'file' as const,
+            captioned: true,
+            auto: false
+          }
+          s.frames.push(frame)
+          return { session: s, frame, warnings: [] }
+        },
+        async finish() {
+          if (!fake.ffmpegOk(opts)) throw missing()
+          const s = fake.sessions.get(root)
+          if (!s) throw new FakeProofError('no_session', 'No session is recording')
+          const id = `proof-${list().length + 1}`
+          const path = join(root, '.orca', 'gif-proofs', `${id}.gif`)
+          writeFileSync(path, Buffer.from('GIF89a'))
+          const p = proof(root, id, 100 + list().length, 6)
+          fake.proofs.set(root, [p, ...list()])
+          fake.sessions.set(root, null)
+          return p
+        },
+        async autoSnap() {
+          throw new FakeProofError('no_session', 'No session is recording')
+        },
+        async cancel() {
+          fake.sessions.set(root, null)
+        },
+        async active() {
+          return fake.sessions.get(root) ?? null
+        },
+        async list() {
+          return list()
+        },
+        async remove(id) {
+          if (!list().some((p) => p.id === id)) throw new FakeProofError('not_found', `No proof named ${id}`)
+          fake.proofs.set(
+            root,
+            list().filter((p) => p.id !== id)
+          )
+        }
+      }
+      return store
+    }
+  }
+  return fake
+}
+
+function proof(root: string, id: string, createdAt: number, bytes: number, labels: string[] = []): Proof {
+  return {
+    id,
+    path: join(root, '.orca', 'gif-proofs', `${id}.gif`),
+    embedPath: `.orca/gif-proofs/${id}.gif`,
+    createdAt,
+    worktree: root,
+    worktreeName: 'wt',
+    branch: 'main',
+    frameCount: 3,
+    fps: 2,
+    width: 320,
+    height: 200,
+    bytes,
+    labels,
+    sessionId: 's0'
+  }
+}
+
+let root: string
+let other: string
+let worker: TestWorker | undefined
+let deactivate: (() => void) | undefined
+
+afterEach(async () => {
+  await worker?.deactivate()
+  deactivate?.()
+  worker = undefined
+  rmSync(root, { recursive: true, force: true })
+  rmSync(other, { recursive: true, force: true })
+})
+
+async function setup(opts: { copied?: string | null; focused?: string | null } = {}) {
+  root = mkdtempSync(join(tmpdir(), 'gif-proof-ws-'))
+  other = mkdtempSync(join(tmpdir(), 'gif-proof-other-'))
+  mkdirSync(join(root, '.orca', 'gif-proofs'), { recursive: true })
+  mkdirSync(join(other, '.orca', 'gif-proofs'), { recursive: true })
+  const focused = opts.focused === undefined ? WS : opts.focused
+  const host = mockHost({
+    results: {
+      'workspace.readContext': focused ? { workspaceId: focused, branch: 'main', displayName: 'wt', terminals: [] } : null,
+      'workspace.list': {
+        workspaces: [
+          { id: WS, kind: 'worktree', name: 'My worktree', path: root, branch: 'main', hostId: 'local' },
+          { id: OTHER, kind: 'folder', name: 'Other', path: other, branch: null, hostId: null },
+          { id: REMOTE, kind: 'worktree', name: 'Far away', path: '/srv/x', branch: 'dev', hostId: 'ssh:box' }
+        ],
+        truncated: false
+      },
+      'editor.open': { opened: true }
+    }
+  })
+  const fake = fakeStore()
+  const copies: string[] = []
+  const app = createWorker({
+    loadStore: async () => fake.module,
+    watch: null,
+    debounceMs: 0,
+    orcaBin: null,
+    copyText: async (text) => {
+      copies.push(text)
+      return opts.copied === undefined ? 'wl-copy' : opts.copied
+    }
+  })
+  deactivate = app.deactivate
+  worker = await mountWorker({ default: app.activate, deactivate: app.deactivate }, { host })
+  return { worker, host, fake, copies }
+}
+
+async function rejection(p: Promise<unknown>): Promise<Error & { code?: string }> {
+  try {
+    await p
+  } catch (err) {
+    return err as Error & { code?: string }
+  }
+  throw new Error('expected a rejection')
+}
+
+test('state for the focused workspace, newest first, with Markdown', async () => {
+  const { worker, fake } = await setup()
+  fake.proofs.set(root, [proof(root, 'b', 20, 10, ['Saved']), proof(root, 'a', 10, 10)])
+  const state = (await worker.request('proofs.state', {})) as PanelState
+  assert.equal(state.workspace?.id, WS)
+  assert.equal(state.workspace?.name, 'My worktree')
+  assert.equal(state.workspace?.branch, 'main')
+  assert.equal(state.unavailable, null)
+  assert.equal(state.preflight?.ffmpeg.ok, true)
+  assert.deepEqual(
+    state.proofs.map((p) => [p.id, p.markdown]),
+    [
+      ['b', '![GIF proof: Saved](.orca/gif-proofs/b.gif)'],
+      ['a', '![GIF proof: a](.orca/gif-proofs/a.gif)']
+    ]
+  )
+  assert.equal(fake.created[0].root, root)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('no focused workspace, and a remote one, give workspace null with the reason', async () => {
+  const { worker } = await setup({ focused: null })
+  const none = (await worker.request('proofs.state', null)) as PanelState
+  assert.equal(none.workspace, null)
+  assert.deepEqual(none.unavailable, { reason: 'none' })
+  const remote = (await worker.request('proofs.state', { workspaceId: REMOTE })) as PanelState
+  assert.equal(remote.workspace, null)
+  assert.deepEqual(remote.unavailable, { reason: 'remote', name: 'Far away', hostId: 'ssh:box' })
+  const err = await rejection(worker.request('proofs.snap', { workspaceId: REMOTE }))
+  assert.match(err.message, /not_local: Far away is on another machine/)
+})
+
+test('debug.config pins a workspace and overrides ffmpeg, then resets', async () => {
+  const { worker, fake } = await setup()
+  fake.proofs.set(other, [proof(other, 'o', 5, 4)])
+  const cfg = await worker.request('debug.config', { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg' })
+  assert.deepEqual(cfg, { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg' })
+  assert.ok(worker.posts.some((p) => p.event === 'proofs.changed'))
+  const state = (await worker.request('proofs.state', {})) as PanelState
+  assert.equal(state.workspace?.id, OTHER)
+  assert.equal(state.workspace?.branch, null)
+  assert.deepEqual(state.debug, { workspaceId: OTHER, ffmpegBin: '/nope/ffmpeg' })
+  assert.equal(state.preflight?.ffmpeg.ok, false)
+  assert.match(state.preflight?.ffmpeg.hint ?? '', /dnf install ffmpeg/)
+  assert.equal(fake.created.at(-1)?.ffmpegBin, '/nope/ffmpeg')
+  // An explicit workspaceId still wins over the pin.
+  assert.equal(((await worker.request('proofs.state', { workspaceId: WS })) as PanelState).workspace?.id, WS)
+  const bad = await rejection(worker.request('debug.config', { workspaceId: 'identity:nope' }))
+  assert.match(bad.message, /unknown_workspace/)
+  assert.deepEqual(await worker.request('debug.config', { workspaceId: null, ffmpegBin: null }), {
+    workspaceId: null,
+    ffmpegBin: null
+  })
+  assert.equal(((await worker.request('proofs.state', {})) as PanelState).workspace?.id, WS)
+})
+
+test('proofs.read answers a GIF in pieces that reassemble to the same bytes', async () => {
+  const { worker, fake } = await setup()
+  const bytes = randomBytes(CHUNK_BYTES * 2 + 1234)
+  writeFileSync(join(root, '.orca', 'gif-proofs', 'big.gif'), bytes)
+  fake.proofs.set(root, [proof(root, 'big', 1, bytes.length)])
+  const pieces: Buffer[] = []
+  let offset: number | null = 0
+  let calls = 0
+  while (offset !== null) {
+    const out = (await worker.request('proofs.read', { id: 'big', offset })) as { b64: string; next: number | null; bytes: number }
+    assert.equal(out.bytes, bytes.length)
+    assert.ok(out.b64.length < 1024 * 1024, 'each answer stays under 1 MiB')
+    pieces.push(Buffer.from(out.b64, 'base64'))
+    offset = out.next
+    calls++
+  }
+  assert.equal(calls, 3)
+  assert.ok(Buffer.concat(pieces).equals(bytes))
+  const missing = await rejection(worker.request('proofs.read', { id: 'gone', offset: 0 }))
+  assert.match(missing.message, /^not_found: /)
+})
+
+test('panel mutations answer the new state and post proofs.changed', async () => {
+  const { worker } = await setup()
+  const snap = (await worker.request('proofs.snap', { label: 'Opened settings' })) as PanelState & { warnings: string[] }
+  assert.equal(snap.active?.frames.length, 1)
+  assert.equal(snap.active?.frames[0].label, 'Opened settings')
+  assert.deepEqual(snap.warnings, [])
+  assert.ok(worker.posts.some((p) => p.event === 'proofs.changed' && (p.payload as { reason: string }).reason === 'snap'))
+  await worker.request('proofs.snap', null)
+  const done = (await worker.request('proofs.finish', {})) as PanelState & { proofId: string }
+  assert.equal(done.proofId, 'proof-1')
+  assert.equal(done.active, null)
+  assert.deepEqual(
+    done.proofs.map((p) => p.id),
+    ['proof-1']
+  )
+  const before = worker.posts.length
+  const after = (await worker.request('proofs.delete', { id: 'proof-1' })) as PanelState
+  assert.deepEqual(after.proofs, [])
+  assert.equal(worker.posts.length, before + 1)
+  assert.equal(worker.posts.at(-1)?.event, 'proofs.changed')
+})
+
+test('proofs.start starts the recorder by default; auto: false gives a manual session', async () => {
+  const { worker, fake } = await setup()
+  const live = (await worker.request('proofs.start', {})) as PanelState
+  assert.equal(fake.starts.at(-1)?.auto, true)
+  assert.equal(live.active?.recorder?.pid, 4242)
+  assert.ok(worker.posts.some((p) => p.event === 'proofs.changed' && (p.payload as { reason: string }).reason === 'start'))
+  const busy = await rejection(worker.request('proofs.start', {}))
+  assert.match(busy.message, /^session_active: /)
+  await worker.request('proofs.cancel', {})
+  const manual = (await worker.request('proofs.start', { auto: false })) as PanelState
+  assert.equal(fake.starts.at(-1)?.auto, false)
+  assert.equal(manual.active?.recorder, null)
+})
+
+test('Capture Proof Frame with nothing recording starts a manual session', async () => {
+  const { worker, fake } = await setup()
+  assert.equal(await worker.command('proof.snap'), 'Frame 1 captured.')
+  assert.equal(fake.starts.at(-1)?.auto, undefined)
+  const state = (await worker.request('proofs.state', {})) as PanelState
+  assert.equal(state.active?.recorder, null)
+  assert.equal(state.active?.frames.length, 1)
+})
+
+test('cancel drops the session', async () => {
+  const { worker } = await setup()
+  await worker.request('proofs.snap', {})
+  const state = (await worker.request('proofs.cancel', {})) as PanelState
+  assert.equal(state.active, null)
+})
+
+test("store error codes reach the caller as '<code>: <message>' with the hint", async () => {
+  const { worker } = await setup()
+  const del = await rejection(worker.request('proofs.delete', { id: 'nope' }))
+  assert.match(del.message, /^not_found: No proof named nope/)
+  const fin = await rejection(worker.request('proofs.finish', {}))
+  assert.match(fin.message, /^no_session: /)
+  await worker.request('debug.config', { ffmpegBin: '/nope/ffmpeg' })
+  const snap = await rejection(worker.request('proofs.snap', {}))
+  assert.match(snap.message, /^ffmpeg_missing: ffmpeg was not found\. Install it: sudo dnf install ffmpeg$/)
+  const unknown = await rejection(worker.request('proofs.state', { workspaceId: 'identity:zzz' }))
+  assert.match(unknown.message, /^unknown_workspace: /)
+})
+
+test('a store module that fails to load is store_unavailable', async () => {
+  root = mkdtempSync(join(tmpdir(), 'gif-proof-ws-'))
+  other = mkdtempSync(join(tmpdir(), 'gif-proof-other-'))
+  const app = createWorker({ loadStore: async () => Promise.reject(new Error('boom')), watch: null, orcaBin: null })
+  deactivate = app.deactivate
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: WS, branch: 'main', displayName: 'wt', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: WS, kind: 'worktree', name: 'W', path: root, branch: 'main', hostId: 'local' }],
+        truncated: false
+      }
+    }
+  })
+  worker = await mountWorker({ default: app.activate, deactivate: app.deactivate }, { host })
+  const err = await rejection(worker.request('proofs.state', {}))
+  assert.match(err.message, /^store_unavailable: The proof store failed to load: boom/)
+})
+
+test('proofs.open opens the GIF by its path relative to the workspace', async () => {
+  const { worker, host, fake } = await setup()
+  writeFileSync(join(root, '.orca', 'gif-proofs', 'a.gif'), Buffer.from('GIF89a'))
+  fake.proofs.set(root, [proof(root, 'a', 1, 6), proof(root, 'ghost', 0, 6)])
+  assert.deepEqual(await worker.request('proofs.open', { id: 'a' }), { opened: true })
+  assert.deepEqual(host.callsOf('editor.open').at(-1), { workspaceId: WS, path: '.orca/gif-proofs/a.gif' })
+  const gone = await rejection(worker.request('proofs.open', { id: 'ghost' }))
+  assert.match(gone.message, /^not_found: ghost\.gif is gone/)
+  assert.deepEqual(worker.refusals, [])
+})
+
+test('proofs.copy reports whether a clipboard tool worked', async () => {
+  const ok = await setup()
+  assert.deepEqual(await ok.worker.request('proofs.copy', { text: '![x](y.gif)' }), { copied: true, tool: 'wl-copy' })
+  assert.deepEqual(ok.copies, ['![x](y.gif)'])
+})
+
+test('proofs.copy says copied: false when no tool works', async () => {
+  const none = await setup({ copied: null })
+  assert.deepEqual(await none.worker.request('proofs.copy', { text: 't' }), { copied: false, tool: null })
+})
+
+test('palette commands answer one sentence each', async () => {
+  const { worker, fake } = await setup()
+  assert.equal(
+    await worker.command('proof.start'),
+    'Recording a proof in My worktree: a frame is kept whenever the picture changes; run "Export Proof GIF" to stop and save it.'
+  )
+  assert.equal(fake.starts.at(-1)?.auto, true)
+  assert.equal(await worker.command('proof.start'), 'Could not start recording: A session is already recording.')
+  assert.equal(await worker.command('proof.snap'), 'Frame 1 captured.')
+  assert.equal(await worker.command('proof.finish'), 'GIF saved: .orca/gif-proofs/proof-1.gif (3 frames).')
+  assert.equal(await worker.command('proof.finish'), 'Could not export the GIF: No session is recording.')
+  await worker.request('debug.config', { ffmpegBin: '/nope/ffmpeg' })
+  assert.equal(
+    await worker.command('proof.snap'),
+    'Could not capture a frame: ffmpeg was not found. Install it: sudo dnf install ffmpeg.'
+  )
+  assert.ok(worker.posts.some((p) => p.event === 'proofs.changed' && (p.payload as { reason: string }).reason === 'command snap'))
+})
+
+test('commands with no focused workspace say what to do', async () => {
+  const { worker } = await setup({ focused: null })
+  assert.equal(await worker.command('proof.snap'), 'No workspace is focused. Open a worktree in Orca first.')
+})
+
+test('workspace and agent events post proofs.changed', async () => {
+  const { worker } = await setup()
+  const before = worker.posts.length
+  await worker.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', state: 'done', receivedAt: 1 })
+  await worker.emit('workspace.changed', { context: null })
+  await new Promise((r) => setTimeout(r, 5))
+  assert.ok(worker.posts.slice(before).some((p) => p.event === 'proofs.changed'))
+})
+
+test('debug.press: one panel claims, the rest stand down, and the result comes back', async () => {
+  const { worker } = await setup()
+  const press = worker.request('debug.press', { control: 'copy', proofId: 'a', timeoutMs: 2000 }) as Promise<{
+    ok: boolean
+    detail: string
+    panels: number
+  }>
+  await new Promise((r) => setTimeout(r, 5))
+  const post = worker.posts.find((p) => p.event === 'debug.press')
+  assert.ok(post)
+  const { nonce, control, proofId } = post.payload as { nonce: string; control: string; proofId: string }
+  assert.equal(control, 'copy')
+  assert.equal(proofId, 'a')
+  assert.deepEqual(await worker.request('debug.claim', { nonce }, { panel: 'one' }), { go: true })
+  assert.deepEqual(await worker.request('debug.claim', { nonce }, { panel: 'two' }), { go: false })
+  await worker.request('debug.result', { nonce, ok: true, detail: 'Copied via wl-copy: x' })
+  assert.deepEqual(await press, { ok: true, detail: 'Copied via wl-copy: x', panels: 2 })
+})
+
+test('debug.press with no panel times out with no_panel', async () => {
+  const { worker } = await setup()
+  const out = (await worker.request('debug.press', { control: 'record', timeoutMs: 100 })) as { ok: boolean; detail: string }
+  assert.equal(out.ok, false)
+  assert.match(out.detail, /^no_panel: /)
+})

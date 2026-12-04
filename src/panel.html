@@ -1,21 +1,80 @@
 <!doctype html>
-<html><head><meta charset="utf-8"><style>body{font:13px var(--orca-font-sans);color:var(--orca-foreground);background:var(--orca-background)}img{max-width:100%;border:1px solid var(--orca-border)}</style></head>
-<body>
-<p id="log">loading…</p>
-<p>data:</p><img id="a" alt="data url">
-<p>blob:</p><img id="b" alt="blob url">
-<button id="copy">copy</button>
-<script type="module">
-const log = (m) => { document.getElementById('log').textContent += ' | ' + m; console.log(m) }
-try {
-  const { output } = await orca.host.call('plugin.request', { name: 'spike.gif' })
-  log('got ' + output.b64.length)
-  const a = document.getElementById('a'); a.onload = () => log('data ok'); a.onerror = () => log('data BLOCKED')
-  a.src = 'data:image/gif;base64,' + output.b64
-  const bin = Uint8Array.from(atob(output.b64), (c) => c.charCodeAt(0))
-  const b = document.getElementById('b'); b.onload = () => log('blob ok'); b.onerror = () => log('blob BLOCKED')
-  b.src = URL.createObjectURL(new Blob([bin], { type: 'image/gif' }))
-  const ctx = await orca.plugin.request('spike.ctx'); log('ctx ' + JSON.stringify(ctx))
-} catch (e) { log('ERR ' + (e.code || '') + ' ' + e.message) }
-document.getElementById('copy').onclick = async () => { try { await navigator.clipboard.writeText('hi'); log('clip ok') } catch (e) { log('clip ERR ' + e.message) } }
-</script></body></html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GIF Proofs</title>
+    <link rel="stylesheet" href="./panel/panel.css" />
+  </head>
+  <body>
+    <!-- Workspace the proofs belong to: always named, so a proof is never read for the wrong branch. -->
+    <header class="hd" id="header" hidden>
+      <h1 class="hd-title" id="ws-name"></h1>
+      <p class="hd-meta">
+        <span class="branch" id="ws-branch"></span>
+        <span class="tag" id="pinned" hidden title="Pinned with debug.config, not the focused workspace">pinned</span>
+      </p>
+    </header>
+
+    <section class="rec" id="record" aria-label="Record a proof" hidden>
+      <div class="warn" id="ffmpeg" role="note" hidden>
+        <p class="warn-title"><span aria-hidden="true">⚠</span> ffmpeg is not installed</p>
+        <p class="warn-text">Recording builds GIFs with ffmpeg. Install it, then press Check again.</p>
+        <pre class="hint" id="ffmpeg-hint" tabindex="0" aria-label="Install command"></pre>
+        <div class="row">
+          <button type="button" class="btn secondary" data-control="recheck">Check again</button>
+        </div>
+      </div>
+
+      <div class="banner" id="rec-banner" hidden>
+        <p class="banner-line"><span class="rec-dot" id="rec-dot" aria-hidden="true"></span><span id="rec-title"></span></p>
+        <p class="banner-last" id="rec-last"></p>
+      </div>
+
+      <div id="rec-controls">
+        <!-- No session: one press starts an automatic recording. -->
+        <div id="rec-idle">
+          <div class="row">
+            <button type="button" class="btn primary grow" data-control="record">Record</button>
+          </div>
+          <p class="note">Keeps a frame whenever the screen changes, until you stop.</p>
+        </div>
+        <!-- A session: stop (or export) is the main action; discard and an explicit frame are quiet. -->
+        <div class="row" id="rec-active" hidden>
+          <button type="button" class="btn primary grow" data-control="stop-export" id="stop-export">Stop &amp; export</button>
+          <button type="button" class="btn ghost" data-control="discard">Discard</button>
+        </div>
+        <div class="row confirm" id="discard-confirm" hidden>
+          <span class="confirm-q" id="discard-q">Discard this recording?</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn danger" data-control="discard-confirm">Discard</button>
+          <button type="button" class="btn ghost" data-control="discard-cancel">Keep</button>
+        </div>
+        <div class="row add" id="rec-add" hidden>
+          <label class="field grow">
+            <span class="sr-only">Label for an extra frame (optional)</span>
+            <input id="label" data-control="label" type="text" maxlength="80" autocomplete="off" spellcheck="false"
+              placeholder="Label a key moment (optional)" />
+          </label>
+          <button type="button" class="btn secondary" data-control="add-frame">Add frame</button>
+        </div>
+        <p class="note" id="caption-warn" hidden></p>
+      </div>
+      <p class="status" id="rec-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <main id="body" aria-busy="true">
+      <div class="skeleton" aria-label="Loading proofs">
+        <div class="sk sk-line w60"></div>
+        <div class="sk sk-line w40"></div>
+        <div class="sk sk-btn"></div>
+        <div class="sk sk-media"></div>
+        <div class="sk sk-line w70"></div>
+        <div class="sk sk-line w50"></div>
+      </div>
+    </main>
+
+    <div class="sr-only" id="announce" aria-live="polite"></div>
+    <script type="module" src="./panel/main.ts"></script>
+  </body>
+</html>
