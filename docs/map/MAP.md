@@ -39,3 +39,7 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
   self-ignoring, one JSON sidecar per GIF.
 - [Approving the dev load](tickets/07-approval.md): the agent passes Orca's own fingerprint
   to `orca plugin dev load --approve`, for exactly the access the brief names.
+- [Panel type: components or HTML](tickets/08-panel-type.md): HTML panel; components
+  `Image` cannot show worktree files, a spike showed `blob:` GIFs render.
+- [Panel UX intent](tickets/09-panel-ux.md): newest proof first and playing, workspace
+  always named, delete behind an inline confirm.

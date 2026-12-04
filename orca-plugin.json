@@ -1,0 +1,31 @@
+{
+  "manifestVersion": 2,
+  "id": "agent-gif-proof",
+  "name": "Agent GIF Proof",
+  "version": "0.1.0",
+  "description": "Agents record GIF walkthroughs of their work; the GIF Proofs panel shows them for the focused worktree.",
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      { "id": "gif-proofs", "title": "GIF Proofs", "icon": "play", "entry": "src/panel.html", "ui": "html" }
+    ],
+    "commands": [
+      { "id": "proof.start", "title": "Start Proof Recording", "when": "workspace" },
+      { "id": "proof.snap", "title": "Capture Proof Frame", "when": "workspace" },
+      { "id": "proof.finish", "title": "Export Proof GIF", "when": "workspace" }
+    ],
+    "events": [
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ],
+    "skills": []
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" }
+  ]
+}

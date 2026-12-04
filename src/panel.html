@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>body{font:13px var(--orca-font-sans);color:var(--orca-foreground);background:var(--orca-background)}img{max-width:100%;border:1px solid var(--orca-border)}</style></head>
+<body>
+<p id="log">loading…</p>
+<p>data:</p><img id="a" alt="data url">
+<p>blob:</p><img id="b" alt="blob url">
+<button id="copy">copy</button>
+<script type="module">
+const log = (m) => { document.getElementById('log').textContent += ' | ' + m; console.log(m) }
+try {
+  const { output } = await orca.host.call('plugin.request', { name: 'spike.gif' })
+  log('got ' + output.b64.length)
+  const a = document.getElementById('a'); a.onload = () => log('data ok'); a.onerror = () => log('data BLOCKED')
+  a.src = 'data:image/gif;base64,' + output.b64
+  const bin = Uint8Array.from(atob(output.b64), (c) => c.charCodeAt(0))
+  const b = document.getElementById('b'); b.onload = () => log('blob ok'); b.onerror = () => log('blob BLOCKED')
+  b.src = URL.createObjectURL(new Blob([bin], { type: 'image/gif' }))
+  const ctx = await orca.plugin.request('spike.ctx'); log('ctx ' + JSON.stringify(ctx))
+} catch (e) { log('ERR ' + (e.code || '') + ' ' + e.message) }
+document.getElementById('copy').onclick = async () => { try { await navigator.clipboard.writeText('hi'); log('clip ok') } catch (e) { log('clip ERR ' + e.message) } }
+</script></body></html>
