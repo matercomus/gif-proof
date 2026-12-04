@@ -1,6 +1,7 @@
 # 12. True screen recording for animation proofs
 
-Status: explored on 4 Dec 2026, not built. Owner's request: "explore potential screen recording
+Status: explored on 4 Dec 2026. The owner approved building Route A the same day ("you can try
+the screen recording build we will se how it fairs"); it is built as an opt-in mode. Owner's request: "explore potential screen recording
 not just capturing stills for proofs on uiux animations etc that require higher fps".
 
 Stills top out near 4 frames a second (ticket 11). An easing curve, a hover transition or a
@@ -62,4 +63,5 @@ route: tab only, no screen, every platform. It needs a change in Orca, for examp
   transition exactly.
 - Ask Orca for Route C and move to it when it exists.
 
-Not started: Route A records the owner's real screen, so it waits for the owner's go-ahead.
+Route A is being built as a separate module, `src/core/screencast.ts`. A proof is cut from the
+recording only when the tab is found in it; otherwise the still frames are used.
