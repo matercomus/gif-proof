@@ -87,3 +87,25 @@ route: tab only, no screen, every platform. It needs a change in Orca, for examp
 
 Route A is being built as a separate module, `src/core/screencast.ts`. A proof is cut from the
 recording only when the tab is found in it; otherwise the still frames are used.
+
+## Resolution
+
+Built on 4 Dec 2026 as `start --video`, using Route A2 (GNOME's window stream) with the
+whole-screen recorder as a second backend.
+
+- **What it does:** `start --video` records the Orca window at up to 30 frames a second with
+  no prompt. `finish` finds the browser tab inside the recording, then cuts an MP4 and a GIF
+  from it. The panel plays the MP4 and falls back to the GIF.
+- **When it cannot record:** `start` says why and the proof is built from still frames. This
+  happens when the tab is not visible on screen, when the screen is locked (GNOME refuses new
+  recordings), and on any desktop other than GNOME on Wayland.
+- **Verified:** the module recorded the Orca window live and found the tab (match 0.988,
+  30 frames a second). Detection works inside the plugin worker, which Orca starts without the
+  session's environment variables, by asking the session bus.
+- **Not verified:** a full `start --video` to `finish` run through the store on a real
+  screen. The screen was locked for the rest of the build night, and GNOME refuses to record
+  then. The store's video path is covered by tests with a stand-in recorder.
+- **Not built:** Route B (`animate`, stepping CSS animations) and Route C (Orca's own
+  recorder, not reachable from a plugin).
+- **Privacy:** a raw recording shows the whole Orca window. It stays in the session folder
+  and is deleted at `finish`; only the cropped tab reaches the proof.

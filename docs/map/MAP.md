@@ -1,6 +1,6 @@
 # Map: orca-agent-gif-proof MVP
 
-Local-markdown wayfinder map (no GitHub tracker: the owner asked to keep this local).
+Local-markdown wayfinder map (no GitHub tracker).
 Tickets live in `tickets/`. A ticket is closed when it has a `## Resolution`.
 The owner was asleep, so the orchestrating agent resolved every ticket itself from Orca's
 docs and code and recorded why.
@@ -20,7 +20,10 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
 - Execution is carried in this map (the brief asks for a built MVP, not only decisions).
 - Skills used: wayfinder, codebase-design, ux-engine (intent discovery, review),
   writing-for-agents.
-- Keep it local: no GitHub repo, no push, no publish.
+- The brief said to keep it local. The owner later asked directly for a public GitHub
+  repository with an open-source license and a work-in-progress notice, so the code is at
+  github.com/matercomus/orca-agent-gif-proof (MIT). Screen recordings and any frame showing
+  the owner's desktop stay out of the repository; `docs/proofs/` holds test pages only.
 
 ## Decisions so far
 
@@ -48,6 +51,8 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
 - [Video feel](tickets/11-video-feel.md): capture about 4 frames a second, play frames with
   their real timing, draw a gliding cursor and click rings from pointer events read off the
   page. Still a GIF.
-- [Screen recording](tickets/12-screen-recording.md): explored, not built. GNOME's recorder
-  gives about 39 frames a second with no prompt; stepping CSS animations gives exact frames;
-  Orca's own browser recorder is not reachable from a plugin.
+- [Screen recording](tickets/12-screen-recording.md): built as `start --video`. It records
+  the Orca window through GNOME's window stream (no prompt, 30 frames a second), finds the
+  browser tab inside the recording, and `finish` cuts an MP4 and a GIF from it. GNOME on
+  Wayland only; it falls back to still frames when the tab is not on screen. Orca's own
+  browser recorder is not reachable from a plugin.

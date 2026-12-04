@@ -15,16 +15,23 @@ work, so you can watch what they did instead of re-running it. The agent runs tw
 |---|---|
 | CLI: `start`, `snap`, `finish`, `status`, `list`, `remove`, `cancel`, `doctor` | Works, tested |
 | Background recorder (a frame is kept when the picture changes) | Works, tested |
-| GIF Proofs panel: gallery, Record, Stop & export, Copy Markdown, Open, Delete | Works, UX fixes in progress |
+| Video feel: real timing, a drawn cursor that glides, click rings, captions | Works, tested |
+| GIF Proofs panel: gallery, Record, Add frame, Stop & export, Copy Markdown, Open, Delete | Works, tested |
 | Agent skill `skills/gif-proof` and its installer | Works |
-| Video feel: about 4 frames a second, real timing, drawn cursor and click rings | In progress |
+| `start --video`: real 30 fps screen recording for motion | Early: GNOME on Wayland only, see below |
 | Windows and macOS | Untested; built and run on Linux only |
+
+A recording made by the plugin itself, of a sign-in on a test page:
+
+![GIF proof: sign-in on a test page](docs/proofs/e2e-auto.gif)
 
 ## Requirements
 
 - Orca 1.4.248 or newer
 - `ffmpeg` on `PATH`, with the `drawtext`, `palettegen` and `paletteuse` filters
 - Node 22.18 or newer for the CLI
+- For `start --video` only: GNOME on Wayland, with `gjs` and GStreamer's `pipewiresrc` and
+  `openh264enc`
 
 ## Try it
 
@@ -50,6 +57,16 @@ bin/orca-gif-proof finish     # prints the GIF path and a Markdown embed line
 Proofs are stored in `.orca/gif-proofs/` inside the worktree and are ignored by git.
 `finish --out docs/proofs/<name>.gif` also copies the GIF to a path you can commit, which is
 what a pull request needs: GitHub only shows an image that is committed or uploaded.
+
+## Video proofs
+
+`start --video` also records the Orca window as real video, for claims about motion (an
+animation, a transition, a hover effect). `finish` then makes an MP4 beside the GIF, and the
+panel plays it. Limits today:
+
+- GNOME on Wayland only. `doctor` says whether it is available on your machine.
+- It records what is on screen, so the tab must be visible and the screen unlocked. When it
+  cannot record, `start` says why and the proof is built from still frames.
 
 ## The agent skill
 
