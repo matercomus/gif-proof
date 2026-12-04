@@ -48,3 +48,6 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
 - [Video feel](tickets/11-video-feel.md): capture about 4 frames a second, play frames with
   their real timing, draw a gliding cursor and click rings from pointer events read off the
   page. Still a GIF.
+- [Screen recording](tickets/12-screen-recording.md): explored, not built. GNOME's recorder
+  gives about 39 frames a second with no prompt; stepping CSS animations gives exact frames;
+  Orca's own browser recorder is not reachable from a plugin.
