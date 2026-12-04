@@ -57,8 +57,23 @@ export type Session = {
    * page could not be read (window captures, a page that blocks scripts).
    */
   pointer: PointerEvent[]
+  /**
+   * Non-null only while a true screen recording runs beside the still frames
+   * (`start --video`). The raw recording can show more than the page, so it never leaves
+   * the session folder: `finish` cuts the proof from it and deletes it.
+   */
+  video: VideoRecording | null
+  /** Why video was asked for and is not recording; absent when it records or was not asked for. */
+  videoUnavailable?: string
 }
 /** `stopped` is a signal from outside; the other three are the recorder giving up by itself. */
+export type VideoRecording = {
+  backend: string
+  pid: number
+  /** The raw recording inside the session folder. */
+  file: string
+  startedAt: number
+}
 export type RecorderStopCode = 'max_frames' | 'max_seconds' | 'capture_failed' | 'stopped'
 export type PointerEvent = {
   /** `click` is a press, `input` is typing into a field (x, y are the field's centre). */
@@ -100,9 +115,26 @@ export type Proof = {
   /** Step labels in frame order; frames without a label are left out. */
   labels: string[]
   sessionId: string
+  /**
+   * The same proof as a real video (30 frames a second), when it was recorded with
+   * `start --video` and the page was found in the recording; otherwise null. The GIF is
+   * then cut from this video.
+   */
+  video: ProofVideo | null
 }
 
+export type ProofVideo = {
+  /** Absolute path of the MP4, beside the GIF. */
+  path: string
+  bytes: number
+  fps: number
+  durationMs: number
+  width: number
+  height: number
+}
 export type Preflight = {
+  /** True screen recording: available on GNOME today. `reason` is one sentence either way. */
+  screencast: { ok: boolean; backend: string | null; reason: string }
   ffmpeg: {
     ok: boolean
     version: string | null
@@ -134,6 +166,12 @@ export type StartOptions = {
    * the worker pass true unless asked for a manual session.
    */
   auto?: boolean
+  /**
+   * Also record the screen as real video, for animations. Needs `auto`. When recording is
+   * not available, or Orca is not the window in front, the session records stills only and
+   * says why in `Session.videoUnavailable`; it never fails the start. Default false.
+   */
+  video?: boolean
   /** Recorder settings. Defaults: 250 ms (minimum 100), `auto`, 600 frames, 600 s. */
   intervalMs?: number
   source?: CaptureSource
