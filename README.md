@@ -58,6 +58,22 @@ Proofs are stored in `.orca/gif-proofs/` inside the worktree and are ignored by 
 `finish --out docs/proofs/<name>.gif` also copies the GIF to a path you can commit, which is
 what a pull request needs: GitHub only shows an image that is committed or uploaded.
 
+## Annotated proofs
+
+Use `--annotations` on `snap` to mark a step or on `start` to mark every capture. A selector tracks an element as the layout changes. A box targets original screenshot pixels.
+
+```sh
+bin/orca-gif-proof start --annotations '{"kind":"redact","selector":"#account-details"}'
+bin/orca-gif-proof snap --annotations '{"kind":"highlight","selector":"#total"}'
+bin/orca-gif-proof finish
+```
+
+The [GIF proof skill](skills/gif-proof/SKILL.md#annotate-a-step) covers marker and spotlight highlights, outlines, badges, text and redaction.
+
+![Marker, spotlight, outline, numbered steps and captions](docs/proofs/gif-annotations-guide.gif)
+
+![Redaction throughout a recording](docs/proofs/gif-annotations-redaction.gif)
+
 ## Video proofs
 
 `start --video` also records the Orca window as real video, for claims about motion (an

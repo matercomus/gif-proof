@@ -13,6 +13,8 @@ export type CaptureEnv = {
   orcaBin: string
   ffmpegBin: string
   pluginKey: string
+  /** Sample the clock at acquisition, before validation/copy/conversion work. */
+  acquired?: () => void
 }
 
 export function browserArgs(root: string): string[] {
@@ -72,6 +74,7 @@ export async function captureBrowser(env: CaptureEnv, dest: string): Promise<Cap
   const r = reply.result
   const path = [r.path, r.file, r.screenshotPath, r.filePath].find((v) => typeof v === 'string') as string | undefined
   if (path) {
+    env.acquired?.()
     if (!(await isPng(path))) return { ok: false, reason: `orca screenshot wrote ${path}, which is not a PNG` }
     await moveFile(path, dest)
     return { ok: true }
@@ -83,6 +86,7 @@ export async function captureBrowser(env: CaptureEnv, dest: string): Promise<Cap
 export async function captureWindow(env: CaptureEnv, dest: string): Promise<CaptureOutcome> {
   const reply = await orcaCall(env, windowArgs(env.pluginKey, dest), 30_000)
   if (!reply.ok) return reply
+  env.acquired?.()
   const path = typeof reply.result.path === 'string' ? reply.result.path : dest
   if (path !== dest) await moveFile(path, dest)
   if (!(await isPng(dest))) return { ok: false, reason: 'orca plugin shot reported success but wrote no PNG' }
@@ -97,6 +101,7 @@ export async function captureFile(env: CaptureEnv, file: string, dest: string): 
   } catch (err) {
     return { ok: false, reason: `cannot read ${file}: ${(err as Error).message}`, code: 'unreadable' }
   }
+  env.acquired?.()
   if (pngSize(head)) {
     await copyFile(file, dest)
     return { ok: true }

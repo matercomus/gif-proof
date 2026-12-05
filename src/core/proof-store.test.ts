@@ -74,7 +74,7 @@ test('snap numbers frames frame-001, frame-002 … and records them', async () =
     const r2 = await t.store.snap({ file: a })
     const r3 = await t.store.snap({ source: 'file', file: a, label: '  Third\nstep ' })
     assert.deepEqual([r1, r2, r3].map((r) => r.frame.file), ['frame-001.png', 'frame-002.png', 'frame-003.png'])
-    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, source: 'file', auto: false })
+    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, timing: 'acquisition', source: 'file', auto: false })
     assert.equal(r2.frame.label, null)
     const s = await t.store.active()
     assert.equal(s?.frames.length, 3)
@@ -207,9 +207,10 @@ test('auto: falls back to window when the browser has no tab', async () => {
     assert.equal(r.frame.source, 'window')
     const orca = t.of('orca').map((c) => c.args)
     assert.equal(orca[0][0], 'screenshot')
-    const sdir = path.join(t.store.dir, r.session.id)
     assert.deepEqual(orca[1].slice(0, 5), ['plugin', 'shot', 'local.agent-gif-proof', '--window', '--out'])
-    assert.match(orca[1][5], new RegExp(`^${sdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/tick-[0-9a-f]+\\.png$`))
+    const relative = path.relative(t.store.dir, orca[1][5]).split(path.sep)
+    assert.match(relative[0], new RegExp(`^\\.capture-${process.pid}-[A-Za-z0-9]{6}$`))
+    assert.deepEqual(relative.slice(1), ['capture.png'])
     assert.equal(orca[1][6], '--json')
   } finally {
     await t.cleanup()
@@ -739,5 +740,182 @@ test('review 3: --out outside the worktree is refused; a sidecar copy outside it
   } finally {
     await t.cleanup()
     await outside.cleanup()
+  }
+})
+
+test('CJK caption font files survive concurrent preparation but not failure or retry', async () => {
+  let source = ''
+  let failFrame = true
+  let concurrent = 0
+  let peak = 0
+  const used = new Set<string>()
+  const t = await setup({
+    override: async (c) => {
+      if (c.cmd === 'fc-match') return { code: 0, stdout: source, stderr: '' }
+      const vf = c.args[c.args.indexOf('-vf') + 1] ?? ''
+      if (c.cmd === 'ffmpeg' && vf.includes('drawtext')) {
+        const font = /:fontfile=([^:]+):/.exec(vf)?.[1]
+        assert.ok(font && /^\.drawtext-font-[A-Za-z0-9]+\/face$/.test(font), vf)
+        assert.ok(!used.has(font), 'each frame has an independent font scratch path')
+        used.add(font)
+        assert.ok(!vf.includes(source) && !vf.includes('中文'))
+        concurrent++
+        peak = Math.max(peak, concurrent)
+        // Async IO allows the other frame workers to prepare their own links concurrently.
+        assert.equal(await readFile(path.join(c.cwd!, font), 'utf8'), 'fake font')
+        const output = c.args.at(-1)!
+        const label = output.replace(/\.png$/, '-left.txt')
+        assert.match(await readFile(path.join(c.cwd!, label), 'utf8'), /^0[1-5] · 中文 login$/)
+        concurrent--
+        if (failFrame && output === 'cap-002.png') throw new Error('synthetic preparation IO failure')
+      }
+      if (c.cmd === 'ffmpeg' && vf.includes('palettegen')) {
+        assert.ok(!(await readdir(c.cwd!)).some(n => n.startsWith('.drawtext-font-') || /-left\.txt$|-right\.txt$/.test(n)))
+      }
+    },
+  })
+  try {
+    source = path.join(t.root, "font [with space]'s.ttf")
+    await writeFile(source, 'fake font')
+    const s = await t.store.start()
+    const file = await t.png('a.png')
+    for (let i = 0; i < 5; i++) await t.store.snap({ file, label: '中文 login' })
+    await rejectsWith(t.store.finish({ fps: 1 }), 'encode_failed')
+    const sdir = path.join(t.store.dir, s.id)
+    assert.ok(!(await readdir(sdir)).some(n => n.startsWith('.drawtext-font-')))
+    assert.equal(used.size, 5)
+    assert.ok(peak > 1, 'caption preparation overlapped')
+    failFrame = false
+    await t.store.finish({ fps: 1, keepFrames: true })
+    assert.equal(used.size, 10)
+    assert.ok(!(await readdir(sdir)).some(n => n.startsWith('.drawtext-font-')))
+    assert.equal(await readFile(source, 'utf8'), 'fake font')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('CJK font scratch is cleaned before drawtext-missing retry', async () => {
+  let source = ''
+  let withFont = 0
+  let withoutFont = 0
+  const t = await setup({
+    override: async (c) => {
+      if (c.cmd === 'fc-match') return { code: 0, stdout: source, stderr: '' }
+      if (c.cmd === 'ffmpeg' && /^cap-\d+\.png$/.test(c.args.at(-1) ?? '')) {
+        const vf = c.args[c.args.indexOf('-vf') + 1]
+        if (vf.includes('drawtext')) {
+          withFont++
+          const font = /:fontfile=([^:]+):/.exec(vf)?.[1]
+          assert.ok(font)
+          assert.equal(await readFile(path.join(c.cwd!, font), 'utf8'), 'fake font')
+          return { code: 1, stdout: '', stderr: "No such filter: 'drawtext'" }
+        }
+        withoutFont++
+        assert.ok(!(await readdir(c.cwd!)).some(n => n.startsWith('.drawtext-font-')))
+      }
+    },
+  })
+  try {
+    source = path.join(t.root, 'font.ttf')
+    await writeFile(source, 'fake font')
+    await t.store.start()
+    await t.store.snap({ file: await t.png('a.png'), label: '中文' })
+    await t.store.snap({ file: await t.png('b.png'), label: '中文' })
+    const proof = await t.store.finish({ fps: 1 })
+    assert.match(proof.warnings![0], /drawtext/)
+    assert.equal(withFont, 1)
+    assert.equal(withoutFont, 2)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('integration: fixed-rate bilingual GIF captions contain actual distinct CJK glyphs and step numbers', { skip: !realFfmpeg }, async (t) => {
+  const filters = await realRun('ffmpeg', ['-hide_banner', '-filters'])
+  const fonts = await realRun('fc-list', [':charset=4e2d 7530'])
+  if (!/^\s*\S+\s+drawtext\s/m.test(filters.stdout) || fonts.code !== 0 || !fonts.stdout.trim()) {
+    t.skip('drawtext or discoverable CJK font unavailable')
+    return
+  }
+  const { root, cleanup } = await tempRoot()
+  t.after(cleanup)
+  const source = path.join(root, 'source.png')
+  const width = 640
+  const height = 120
+  const r = await realRun('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `color=gray:s=${width}x${height}`, '-frames:v', '1', '-update', '1', source])
+  assert.equal(r.code, 0, r.stderr)
+  const store = createProofStore({ root, run: realRun, now: () => T0, ffmpegBin: 'ffmpeg' })
+  async function render(label: string) {
+    await store.start()
+    await store.snap({ file: source, label })
+    const proof = await store.finish({ fps: 1 })
+    assert.equal(proof.width, width)
+    assert.ok(proof.height > height)
+    const raw = path.join(root, 'output.rgba')
+    const result = await realRun('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', proof.path, '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', raw])
+    assert.equal(result.code, 0, result.stderr)
+    const pixels = await readFile(raw)
+    const mask = (left: number, right: number) => {
+      const values: boolean[] = []
+      for (let y = height; y < proof.height; y++) {
+        for (let x = left; x < right; x++) {
+          values.push(pixels[(y * width + x) * 4] > 80)
+        }
+      }
+      return values
+    }
+    return { numberMask: mask(10, 24), labelMask: mask(35, 150) }
+  }
+  const a = await render('中 login')
+  const b = await render('田 login')
+  assert.ok(a.numberMask.some(Boolean), 'fixed-rate step number was painted')
+  assert.deepEqual(a.numberMask, b.numberMask, 'same visible step number')
+  assert.ok(a.labelMask.some(Boolean) && b.labelMask.some(Boolean))
+  assert.notDeepEqual(a.labelMask, b.labelMask, 'different CJK glyphs, not identical missing-glyph boxes')
+})
+
+test('finish preserves the lag mapping for a legacy frame but moves the cursor forward after acquisition-clock frames', async () => {
+  let clock = T0
+  let picture = 0
+  const scripts: string[] = []
+  const t = await setup({
+    browserImage: () => shot(picture),
+    page: () => null,
+    override: async c => {
+      if (c.cmd === 'ffmpeg' && c.args.includes('-/filter_complex')) {
+        scripts.push(await readFile(path.join(c.cwd!, c.args[c.args.indexOf('-/filter_complex') + 1]), 'utf8'))
+      }
+      return undefined
+    },
+  }, () => clock)
+  try {
+    const s = await t.store.start()
+    await t.store.autoSnap({ source: 'browser' })
+    clock += 2000
+    picture = 100
+    await t.store.autoSnap({ source: 'browser' })
+    clock += 2000
+    picture = 200
+    await t.store.autoSnap({ source: 'browser' })
+    const meta = path.join(t.store.dir, s.id, 'session.json')
+    const stored = JSON.parse(await readFile(meta, 'utf8'))
+    // Simulate a session resumed from origin/main: the middle frame predates the
+    // acquisition timestamp marker, while the final capture uses the new clock.
+    delete stored.frames[1].timing
+    stored.pointer = [
+      { kind: 'click', x: 100, y: 200, at: T0 + 2200, viewport: { width: 1280, height: 720 } },
+      { kind: 'click', x: 500, y: 300, at: T0 + 4200, viewport: { width: 1280, height: 720 } },
+    ]
+    await writeFile(meta, JSON.stringify(stored))
+    assert.deepEqual((await t.store.active())!.frames.map(f => f.timing), ['acquisition', undefined, 'acquisition'])
+    const proof = await t.store.finish()
+    assert.equal(proof.durationMs, 5000)
+    assert.equal(scripts.length, 2)
+    assert.match(scripts[0], /gte\(t,1\.4895\)/, 'old frame uses the start-clock correction')
+    assert.match(scripts[0], /gte\(t,3\.1995\)/, 'new frame does not move the later click backwards')
+    assert.match(scripts[0], /\[1:v\]overlay=x=/, 'moving cursor remains rendered')
+  } finally {
+    await t.cleanup()
   }
 })

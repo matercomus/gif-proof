@@ -16,6 +16,7 @@ import {
   realRun,
   resolveRoot,
 } from './core/proof-store.ts'
+import { parseAnnotations } from './core/annotations.ts'
 import { clockText } from './core/ffmpeg.ts'
 import { recordLoop, type RecordExit, type RecordLoopOptions } from './core/recorder.ts'
 
@@ -38,9 +39,9 @@ const USAGE = `orca-gif-proof: record a GIF proof of your work, a short captione
 
 Usage:
   orca-gif-proof start   [--manual] [--video] [--interval <seconds>] [--source auto|browser|window]
-                         [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
+                         [--annotations <json>] [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
   orca-gif-proof snap    [--label "<text>"] [--source auto|browser|window|file] [--file <image>]
-                         [--worktree <sel>] [--json]
+                         [--annotations <json>] [--worktree <sel>] [--json]
   orca-gif-proof finish  [--max-hold <seconds>] [--no-cursor] [--max-width <px>] [--fps <n>]
                          [--out <name.gif>] [--keep-frames] [--worktree <sel>] [--json]
   orca-gif-proof status  [--json]      the recording session and its frames
@@ -59,6 +60,10 @@ frame at a moment that matters. start --manual records frames only on snap. The 
 stops by itself after --max-frames (600) or --max-seconds (600), and when the session is
 finished or cancelled.
 
+--annotations accepts one JSON object or an array. On start it covers every capture. On
+snap it covers that step. Example: --annotations '{"kind":"outline","selector":"#save"}'.
+Put redactions on start for automatic sessions. Annotations require still-frame capture.
+
 start --video also records the Orca window at 30 frames a second, for animations stills
 cannot show; the tab must stay visible on screen, it works on GNOME only today, and it falls
 back to stills (saying why) when it cannot record. finish then writes <name>.mp4 beside the
@@ -76,9 +81,9 @@ Exit codes: 0 ok, 1 failure, 2 bad usage, 3 ffmpeg missing.`
 type Spec = { flags: string[]; values: string[]; positional: number }
 const COMMON = { flags: ['json'], values: ['worktree'] }
 const SPECS: Record<string, Spec> = {
-  start: { flags: ['force', 'manual', 'video'], values: ['interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
+  start: { flags: ['force', 'manual', 'video'], values: ['annotations', 'interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
   record: { flags: [], values: ['session', 'root'], positional: 0 },
-  snap: { flags: [], values: ['label', 'source', 'file'], positional: 0 },
+  snap: { flags: [], values: ['annotations', 'label', 'source', 'file'], positional: 0 },
   finish: { flags: ['keep-frames', 'no-cursor'], values: ['fps', 'out', 'max-hold', 'max-width'], positional: 0 },
   status: { flags: [], values: [], positional: 0 },
   list: { flags: [], values: [], positional: 0 },
@@ -112,6 +117,7 @@ function parse(cmd: string, args: string[]): Parsed {
       } else if ([...spec.values, ...COMMON.values].includes(name)) {
         const v = eq !== -1 ? a.slice(eq + 1) : args[++i]
         if (v === undefined || (eq === -1 && v.startsWith('--'))) throw new UsageError(`--${name} needs a value`)
+        if (name === 'annotations' && values.has(name)) throw new UsageError('Use one --annotations array for multiple overlays')
         values.set(name, v)
       } else {
         throw new UsageError(`Unknown option for ${cmd}: ${a}`)
@@ -228,6 +234,15 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
       return 0
     }
 
+    const annotationJson = a.values.get('annotations')
+    let annotations
+    if (annotationJson !== undefined) {
+      try {
+        annotations = parseAnnotations(JSON.parse(annotationJson))
+      } catch (error) {
+        throw new UsageError(error instanceof SyntaxError ? '--annotations needs valid JSON' : (error as Error).message)
+      }
+    }
     switch (cmd) {
       case 'start': {
         const manual = a.flags.has('manual')
@@ -241,6 +256,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           throw new UsageError('--manual takes no recorder options (--video, --interval, --source, --max-frames, --max-seconds)')
         }
         const s = await store.start({
+          annotations,
           force: a.flags.has('force'),
           auto: !manual,
           intervalMs: interval === undefined ? undefined : Math.round(interval * 1000),
@@ -272,6 +288,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         }
         const file = a.values.get('file')
         const r = await store.snap({
+          annotations,
           label: a.values.get('label'),
           source: source as CaptureSource | undefined,
           file: file ? path.resolve(io.cwd, file) : undefined,
@@ -347,7 +364,8 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         }
         let exit: RecordExit
         try {
-          exit = await recordLoop({ store, sessionId, settings, signal: ctrl.signal, ...io.recordOptions })
+          const overlap = stored.annotations?.some(a => a.selector) ? 1 : undefined
+          exit = await recordLoop({ store, sessionId, settings, signal: ctrl.signal, overlap, ...io.recordOptions })
         } finally {
           if (own) {
             process.off('SIGTERM', stop)

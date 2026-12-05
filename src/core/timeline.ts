@@ -70,18 +70,19 @@ export function toGifTime(t: number, ats: readonly number[], durations: readonly
 }
 
 /**
- * A screenshot is taken some time after its capture starts, so a frame whose capture started
- * shortly before an event usually already shows that event's result (the toast after a
- * click). Measured: a browser screenshot takes about 650 ms.
+ * Legacy frames were dated at request start. A screenshot started shortly before an
+ * event usually already shows that event's result (the toast after a click).
+ * Measured: a browser screenshot takes about 650 ms.
  */
 export const CAPTURE_LAG_MS = 700
 
 /**
- * Where a pointer event lands on the GIF timeline: like `toGifTime`, except that an event
- * less than CAPTURE_LAG_MS after a frame's capture started lands just before that frame, so
- * the cursor arrives as the result appears, not after it. Never before the frame ahead.
+ * Where a pointer event lands on the GIF timeline. Legacy frames used the request-start
+ * clock, so their lag correction lands a nearby event just before the pictured result.
+ * Acquisition-clock frames already align with the image; don't move subsequent clicks
+ * backwards. Mixed sessions retain the old correction only for their legacy frames.
  */
-export function eventGifTime(t: number, ats: readonly number[], durations: readonly number[], starts: readonly number[]): number {
+export function eventGifTime(t: number, ats: readonly number[], durations: readonly number[], starts: readonly number[], acquired?: readonly boolean[]): number {
   const g = toGifTime(t, ats, durations, starts)
   let i = -1
   for (let k = ats.length - 1; k >= 0; k--) {
@@ -90,7 +91,7 @@ export function eventGifTime(t: number, ats: readonly number[], durations: reado
       break
     }
   }
-  if (i <= 0 || t - ats[i] >= CAPTURE_LAG_MS) return g
+  if (i <= 0 || acquired?.[i] || t - ats[i] >= CAPTURE_LAG_MS) return g
   return Math.max(starts[i] - 10, starts[i - 1])
 }
 

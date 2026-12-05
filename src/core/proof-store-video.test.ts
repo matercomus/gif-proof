@@ -16,7 +16,7 @@ const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
 const VIDEO_PID = 777
 const RECORDER_PID = 4242
 
-type Log = { signalled: number[]; start: ScStart[]; stills: string[]; stop: number; locate: Parameters<ScreencastFns['locate']>[1][]; render: Parameters<ScreencastFns['render']>[1][] }
+type Log = { signalled: number[]; start: ScStart[]; stills: string[]; stillTimes: number[]; stop: number; locate: Parameters<ScreencastFns['locate']>[1][]; render: Parameters<ScreencastFns['render']>[1][] }
 
 async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; startErr?: Error; locate?: LocateResult; stopErr?: Error; renderErr?: Error; isHelper?: (pid: number) => Promise<boolean> } = {}) {
   const { root, cleanup } = await tempRoot()
@@ -24,7 +24,7 @@ async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; start
   let picture = 0
   const f = fakeRun({ browserImage: () => shot(picture), page: () => ({ url: 'http://x/', title: 'Page' }), ...o.fake })
   const alive = new Set<number>()
-  const log: Log = { signalled: [], start: [], stills: [], stop: 0, locate: [], render: [] }
+  const log: Log = { signalled: [], start: [], stills: [], stillTimes: [], stop: 0, locate: [], render: [] }
   const sc: Partial<ScreencastFns> = {
     detect: async () => ({ ok: true, backend: 'gnome-window', fallback: null, reason: 'Mutter can record the focused window.', gjs: 'gjs', helper: 'h.js' }),
     start: async (s) => {
@@ -33,6 +33,7 @@ async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; start
       if (still) {
         assert.ok(existsSync(still.file), 'the check still is on disk while it is checked')
         log.stills.push(still.file)
+        log.stillTimes.push(still.at)
       }
       if (o.startErr) throw o.startErr
       await writeFile(`${s.file}.mkv`, 'raw video')
@@ -361,6 +362,31 @@ test('locateMoments: needs a long still stretch, verifies far away, keeps one si
   assert.ok(m)
   assert.equal(m.first.index, 0)
   assert.equal(m.verify.index, 0, 'falls back to the end of the first stretch')
+})
+
+test('650 ms screenshot latency preserves video confirmation, anchors, cut and subtitle timing', async t => {
+  let request = T0
+  const fixture = await setup({ fake: { browserImage: () => {
+    fixture.setClock(request + 650)
+    return shot(0)
+  } } })
+  t.after(fixture.cleanup)
+  await fixture.store.start({ auto: true, video: true })
+  assert.deepEqual(fixture.log.stillTimes, [T0], 'start confirmation uses request time')
+  for (const ms of [1000, 3200]) {
+    request = T0 + ms
+    fixture.setClock(request)
+    const capture = await fixture.store.snap({ source: 'browser', label: String(ms) })
+    assert.equal(capture.frame.at, request + 650, 'still GIF uses acquisition time')
+    assert.equal(capture.frame.videoRequestedAt, request, 'video uses request time')
+  }
+  fixture.setClock(T0 + 5400)
+  const proof = await fixture.store.finish()
+  assert.ok(proof.video, 'both stable video anchors survived the response delay')
+  const cut = fixture.log.render[0]
+  assert.equal(cut.fromMs, 500)
+  assert.equal(cut.toMs, 4400)
+  assert.deepEqual(cut.captions?.map(c => c.atMs), [500, 2700])
 })
 
 test('review 2: a failed finish keeps the recording, and the retry cuts the video from it', async () => {

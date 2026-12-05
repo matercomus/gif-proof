@@ -1,11 +1,14 @@
 // The proof store: recording sessions, frames and finished GIF proofs of one worktree.
-// The file system under `<root>/.orca/gif-proofs/` is the only state; every method re-reads
-// it, so the CLI and the worker never disagree. `run` is the one seam (real or fake).
+// Persistent state lives under `<root>/.orca/gif-proofs/`; every method re-reads it so
+// the CLI and worker agree. `run` is the one seam (real or fake).
 
+import { type Annotation, parseAnnotations } from './annotations.ts'
+import { prepareDrawtextFont, renderAnnotations } from './annotation-render.ts'
+import { captureAnnotatedBrowser } from './annotation-browser.ts'
 import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   CaptureSource,
@@ -324,6 +327,10 @@ export async function markRecorderStopped(dir: string, sessionId: string, code: 
 
 // ---------------------------------------------------------------- the store
 
+// A synchronous sample at the CLI response is visible to all stores in this process
+// before their asynchronous scratch metadata writes finish. Null means no response yet.
+const captureClocks = new Map<string, number | null>()
+
 export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const root = path.resolve(opts.root)
   const dir = path.join(root, '.orca', 'gif-proofs')
@@ -366,7 +373,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   async function readSession(id: string): Promise<Session | null> {
     const s = await readJson<Session>(sessionFile(id))
     if (!s || !Array.isArray(s.frames)) return null
-    const frames = s.frames.map((f) => ({ file: f.file, label: f.label ?? null, at: f.at, source: f.source, auto: f.auto === true }))
+    const frames = s.frames.map((f) => ({
+      file: f.file, label: f.label ?? null, at: f.at, source: f.source, auto: f.auto === true,
+      ...(f.timing === 'acquisition' && { timing: f.timing }),
+      ...(f.videoRequestedAt !== undefined && { videoRequestedAt: f.videoRequestedAt }),
+    }))
     return { ...s, frames, recorder: s.recorder ?? null, pointer: Array.isArray(s.pointer) ? s.pointer : [], video: s.video ?? null }
   }
 
@@ -395,12 +406,46 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     })
   }
 
+  /** Every still capture owns a private scratch directory, outside its session folder.
+   * Its owner PID lets another command remove abandoned captures without racing a
+   * live explicit snap (including one that outlives the session). mkdtemp uses 0700.
+   */
+  async function captureScratch(): Promise<string> {
+    return mkdtemp(path.join(dir, `.capture-${process.pid}-`))
+  }
+
+  async function entriesIfPresent(folder: string): Promise<string[]> {
+    try {
+      return await readdir(folder)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw err
+    }
+  }
+
+  async function scrubAbandonedCaptures(): Promise<void> {
+    for (const name of await entriesIfPresent(dir)) {
+      const owner = /^\.capture-(\d+)-[A-Za-z0-9]{6}$/.exec(name)
+      if (!owner) continue
+      const pid = Number(owner[1])
+      if (pid > 0 && pid !== process.pid && !isAlive(pid)) {
+        await rm(path.join(dir, name), { recursive: true, force: true })
+      }
+    }
+  }
+
   /** Stops a session's recorder, when one runs, and waits for it to exit. */
   async function stopRecorder(id: string | null): Promise<void> {
-    if (!id) return
-    const s = await readSession(id)
+    const s = id ? await readSession(id) : null
     const pid = s?.recorder?.pid
-    if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
+    try {
+      if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
+    } finally {
+      await scrubAbandonedCaptures()
+    }
+    if (pid && pid > 0 && pid !== process.pid && isAlive(pid) && s?.annotations?.some(a => a.kind === 'redact')) {
+      throw new ProofError('invalid', 'The redacted recorder did not stop; retry after it has exited')
+    }
   }
 
   /** The screen recording's handle, for `screencast.ts`. */
@@ -463,7 +508,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   async function start(o: StartOptions = {}): Promise<Session> {
     if (o.video && !o.auto) throw new ProofError('invalid', 'Video recording needs the automatic recorder, not a manual session')
-    const settings = o.auto ? recorderSettings(o) : null
+    const annotations = o.annotations && parseAnnotations(o.annotations)
+    if (annotations && o.video) throw new ProofError('invalid', 'Annotations require still-frame capture. Start without --video.')
+    if (o.source === 'window' && annotations?.some(a => a.selector)) throw new ProofError('invalid', 'Selector annotations require a browser tab')
+    const annotatedSource = o.source === 'window' ? 'window' : 'browser'
+    const settings = o.auto ? recorderSettings(annotations ? { ...o, source: annotatedSource } : o) : null
     const current = await active()
     if (current && !o.force) {
       throw new ProofError(
@@ -483,6 +532,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       startedAt,
       worktree: root,
       branch: await branch(),
+      ...(o.auto && { captureMode: o.video ? 'video' as const : 'automatic' as const }),
+      ...(annotations && { annotations, annotationSource: annotatedSource }),
       frames: [],
       recorder: null,
       pointer: [],
@@ -530,6 +581,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         const dest = path.join(sdir, `confirm-${randomBytes(3).toString('hex')}.png`)
         const sources: Exclude<CaptureSource, 'auto'>[] = settings.source === 'auto' ? ['browser', 'window'] : [settings.source]
         for (const src of sources) {
+          // The screencast locator searches offsets from the request start.
           const at = now()
           if ((await captureFrom(src, dest, undefined)).ok) return { file: dest, at }
         }
@@ -580,8 +632,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   /** Captures into `dest` from one concrete source. */
-  async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined): Promise<CaptureOutcome> {
-    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey }
+  async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined, acquired?: () => void): Promise<CaptureOutcome> {
+    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired }
     try {
       if (source === 'browser') return await captureBrowser(env, dest)
       if (source === 'window') return await captureWindow(env, dest)
@@ -592,20 +644,42 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   /** Captures into `dest`; `auto` tries the browser, then the window. Throws on failure. */
-  async function captureAny(source: CaptureSource, dest: string, file: string | undefined): Promise<Exclude<CaptureSource, 'auto'>> {
+  async function captureAny(source: CaptureSource, dest: string, file: string | undefined, acquired?: () => void): Promise<Exclude<CaptureSource, 'auto'>> {
     if (source === 'auto') {
-      const b = await captureFrom('browser', dest, undefined)
+      const b = await captureFrom('browser', dest, undefined, acquired)
       if (b.ok) return 'browser'
-      const w = await captureFrom('window', dest, undefined)
+      const w = await captureFrom('window', dest, undefined, acquired)
       if (w.ok) return 'window'
       throw new ProofError('capture_failed', `No frame captured. Browser: ${b.reason}. Window: ${w.reason}.`, 'Save a screenshot yourself and pass it with --file <image>.')
     }
-    const r = await captureFrom(source, dest, file)
+    const r = await captureFrom(source, dest, file, acquired)
     if (!r.ok) {
       if (r.code === 'ffmpeg_missing') throw new ProofError('ffmpeg_missing', r.reason, installHint())
       throw new ProofError('capture_failed', `No frame captured from ${source}: ${r.reason}`, 'Save a screenshot yourself and pass it with --file <image>.')
     }
     return source
+  }
+
+  /** All stills sample one acquisition clock before verification/copy/render work.
+   * An annotated auto source stays on the browser even when capture fails. */
+  async function captureFrame(source: CaptureSource, dest: string, file: string | undefined, annotations: Annotation[], sample: () => number, acquired: (at: number) => Promise<void>) {
+    const env = { run, root, orcaBin, ffmpegBin, pluginKey }
+    try {
+      if (annotations.some(a => a.selector)) {
+        if (source !== 'auto' && source !== 'browser') throw new ProofError('invalid', 'Selector annotations require a browser tab')
+        const at = await captureAnnotatedBrowser(env, dest, annotations, sample, acquired)
+        return { source: 'browser' as const, at }
+      }
+      let at: number | undefined
+      const used = await captureAny(annotations.length && source === 'auto' ? 'browser' : source, dest, file, () => { at = sample() })
+      if (at === undefined) throw new Error('Capture did not report an acquisition time')
+      await acquired(at)
+      if (annotations.length) await renderAnnotations(env, dest, annotations, { discardSource: true })
+      return { source: used, at }
+    } catch (err) {
+      if (err instanceof ProofError) throw err
+      throw new ProofError('capture_failed', (err as Error).message)
+    }
   }
 
   /**
@@ -651,44 +725,142 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return null
   }
 
+  type PendingCapture = { sessionId: string; at?: number }
+  const pendingFile = (tmp: string) => path.join(path.dirname(tmp), 'pending.json')
+
   /**
-   * Turns the captured `tmp` (inside the session folder) into the next numbered frame: reserves
-   * the number, records the frame in session.json (sorted by capture time) and remembers its
-   * signature. Captions are drawn by `finish`, which knows how long each label stays.
+   * Register every capture in its existing PID-owned scratch; no session.json writes
+   * on unchanged ticks. A successful keep/drop removes the marker under the session
+   * lock. Failure and dead-process cleanup remove the whole scratch.
    */
-  async function keep(
-    sid: string,
-    tmp: string,
-    k: { at: number; label: string | null; source: Exclude<CaptureSource, 'auto'>; auto: boolean; sig: Uint8Array | null; page: { url: string; title: string } | null }
-  ): Promise<{ session: Session; frame: Frame; warnings: string[] }> {
+  async function withCapturePending<T>(sid: string, tmp: string, fn: (sample: () => number, acquired: (at: number) => Promise<void>) => Promise<T>): Promise<T> {
+    if (!(await exists(sessionFile(sid)))) throw new ProofError('no_session', 'The session ended while the frame was captured')
+    captureClocks.set(tmp, null)
+    try {
+      await writeJsonAtomic(pendingFile(tmp), { sessionId: sid })
+      return await fn(() => {
+        const at = now()
+        captureClocks.set(tmp, at)
+        return at
+      }, async at => {
+        await writeJsonAtomic(pendingFile(tmp), { sessionId: sid, at } satisfies PendingCapture)
+      })
+    } finally {
+      // Until scratch is gone, an unreadable local clock is conservative for other
+      // captures. Successful commits/drop have already removed the marker.
+      captureClocks.delete(tmp)
+    }
+  }
+
+  async function pendingPredecessor(sid: string, token: string, at: number, latestAt: number) {
+    const couldPrecede = (stamp: number | undefined) => stamp === undefined || (stamp >= latestAt && stamp < at)
+    const candidates = (await entriesIfPresent(dir)).flatMap(name => {
+      const owner = /^\.capture-(\d+)-[A-Za-z0-9]{6}$/.exec(name)
+      if (!owner || Number(owner[1]) <= 0 || !defaultIsAlive(Number(owner[1]))) return []
+      const tmp = path.join(dir, name, 'capture.png')
+      return tmp === token ? [] : [tmp]
+    })
+    const pending = await Promise.all(candidates.map(async tmp => {
+      const marker = await readJson<PendingCapture>(pendingFile(tmp))
+      if (marker?.sessionId !== sid) return false
+      // In this process the sample is synchronous. Not yet acquired means its
+      // eventual response will occur later; don't defeat the normal overlap-three
+      // static-page dedup. For another process an unpublished clock is ambiguous.
+      if (captureClocks.has(tmp)) {
+        const stamp = captureClocks.get(tmp)
+        return stamp !== null && couldPrecede(stamp)
+      }
+      return couldPrecede(marker.at)
+    }))
+    return pending.some(Boolean)
+  }
+
+  type KeepInput = {
+    videoRequestedAt?: number
+    at: number
+    label: string | null
+    source: Exclude<CaptureSource, 'auto'>
+    auto: boolean
+    sig: Uint8Array | null
+    page: { url: string; title: string } | null
+  }
+
+  async function dedupState(sdir: string, s: Session, token: string, at: number, sig: Uint8Array | null) {
+    const latest = s.frames.at(-1)
+    const isNewest = !latest || at >= latest.at
+    // Only scan the pending captures if the signature would otherwise be dropped.
+    const last = isNewest && sig ? await readFile(lastSigFile(sdir)).catch(() => null) : null
+    const duplicate = !!sig && !!last && !changed(last, sig) &&
+      !(await pendingPredecessor(s.id, token, at, latest?.at ?? -Infinity))
+    return { isNewest, duplicate }
+  }
+
+  async function recordDrop(s: Session, token: string): Promise<AutoSnapResult> {
+    await rm(pendingFile(token), { force: true })
+    return { session: live(s), frame: null, warnings: [] }
+  }
+
+  // Page metadata is an external CLI call. Check dedup before querying it, and
+  // recheck at commit because another process can publish a frame in between.
+  async function dropBeforePage(sid: string, token: string, at: number, sig: Uint8Array | null): Promise<AutoSnapResult | null> {
     const sdir = sessionDir(sid)
-    // Reserve the next number and move the capture in, in one step under the lock: the highest
-    // frame recorded or on disk, plus one.
-    const out = await withLock(sdir, async () => {
+    if (!(await exists(sdir))) throw new ProofError('no_session', 'The session ended while the frame was captured')
+    return withLock(sdir, async () => {
       const s = await readSession(sid)
+      if (!s) throw new ProofError('no_session', 'The session ended while the frame was captured')
+      const { duplicate } = await dedupState(sdir, s, token, at, sig)
+      return duplicate ? recordDrop(s, token) : null
+    })
+  }
+
+  /**
+   * Commit keep/drop, numbering and signature/page state under the same session lock
+   * across stores. A late result still belongs at its acquisition time, but cannot
+   * replace dedup metadata for a chronologically later frame.
+   */
+  async function keep(sid: string, tmp: string, k: KeepInput & { auto: false }): Promise<SnapResult>
+  async function keep(sid: string, tmp: string, k: KeepInput & { auto: true }): Promise<AutoSnapResult>
+  async function keep(sid: string, tmp: string, k: KeepInput): Promise<AutoSnapResult> {
+    const sdir = sessionDir(sid)
+    if (!(await exists(sdir))) throw new ProofError('no_session', 'The session ended while the frame was captured')
+    return withLock(sdir, async () => {
+      const s = await readSession(sid)
+      if (!s) throw new ProofError('no_session', 'The session ended while the frame was captured')
+      const { isNewest, duplicate } = await dedupState(sdir, s, tmp, k.at, k.auto ? k.sig : null)
+      // An older capture or one with an unresolved predecessor cannot safely be
+      // discarded against the last committed signature.
+      if (duplicate) return recordDrop(s, tmp)
+      let label = k.label
+      if (k.auto && k.page) {
+        const prev = await readJson<{ url?: string; title?: string }>(lastPageFile(sdir))
+        if (!prev || prev.url !== k.page.url || prev.title !== k.page.title) {
+          label = k.page.title.replace(/\s+/g, ' ').trim().slice(0, 200) || null
+        }
+      }
       const names = await readdir(sdir).catch(() => [] as string[])
-      const nums = [...(s?.frames ?? []).map((f) => f.file), ...names]
+      const nums = [...s.frames.map((f) => f.file), ...names]
         .map((f) => /^frame-(\d+)\.png$/.exec(f)?.[1])
         .filter((x): x is string => !!x)
         .map(Number)
       const name = frameName(Math.max(0, ...nums) + 1)
-      await rename(path.join(sdir, tmp), path.join(sdir, name))
-      return name
+      // If a process stops mid-commit, a missing signature is conservative; a stale
+      // signature for the old latest frame could incorrectly discard the next capture.
+      if (isNewest) await rm(lastSigFile(sdir), { force: true })
+      await rename(tmp, path.join(sdir, name))
+      const frame: Frame = {
+        file: name, label, at: k.at, timing: 'acquisition', source: k.source, auto: k.auto,
+        ...(k.videoRequestedAt !== undefined && { videoRequestedAt: k.videoRequestedAt }),
+      }
+      s.frames = [...s.frames, frame].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
+      await writeJsonAtomic(sessionFile(sid), s)
+      if (isNewest) {
+        if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => rm(lastSigFile(sdir), { force: true }).catch(() => {}))
+        if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
+      }
+      await rm(pendingFile(tmp), { force: true })
+      return { session: live(s), frame, warnings: [] }
     })
-    const frame: Frame = { file: out, label: k.label, at: k.at, source: k.source, auto: k.auto }
-    const updated = await updateSession(sid, (s) => {
-      s.frames = [...s.frames.filter((f) => f.file !== out), frame].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
-    })
-    if (!updated) {
-      await rm(path.join(sdir, out), { force: true })
-      throw new ProofError('no_session', 'The session ended while the frame was captured')
-    }
-    if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => {})
-    if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
-    return { session: live(updated), frame, warnings: [] }
   }
-
-  const tickName = () => `tick-${randomBytes(4).toString('hex')}.png`
 
   async function snap(o: SnapOptions = {}): Promise<SnapResult> {
     const source: CaptureSource = o.source ?? (o.file ? 'file' : 'auto')
@@ -704,70 +876,87 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       if (!o.autoStart) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
       session = await start()
     }
+    const step = o.annotations ? parseAnnotations(o.annotations) : []
+    if (step.length && (session.captureMode === 'video' || session.video)) throw new ProofError('invalid', 'Annotations require still-frame capture')
+    if (step.some(a => a.kind === 'redact') && (session.captureMode === 'automatic' || session.recorder || session.recorderStopped)) {
+      throw new ProofError('invalid', 'Set automatic redactions on start so every capture is protected')
+    }
+    const annotations = [...(session.annotations ?? []), ...step]
+    const effectiveSource = source === 'auto' && session.annotationSource ? session.annotationSource : source
+    if (session.captureMode === 'automatic' && session.annotations?.some(a => a.kind === 'redact') &&
+        effectiveSource !== session.annotationSource) {
+      throw new ProofError('invalid', 'Use the recording source for this redacted session so the mask stays in its coordinate space')
+    }
     const sid = session.id
-    const sdir = sessionDir(sid)
-    const tmp = tickName()
-    const at = now()
+    const scratch = await captureScratch()
+    const tmp = path.join(scratch, 'capture.png')
     try {
-      const used = await captureAny(source, path.join(sdir, tmp), file)
-      // Remember what this frame looks like, so the recorder does not take it again.
-      const sig = session.recorder ? await signature(sdir, tmp) : null
-      const page = session.recorder && used === 'browser' ? await currentPage() : null
-      return await keep(sid, tmp, { at, label, source: used, auto: false, sig, page })
+      return await withCapturePending(sid, tmp, async (sample, acquired) => {
+        const videoRequestedAt = session.video || session.captureMode === 'video' ? now() : undefined
+        const captured = await captureFrame(effectiveSource, tmp, file, annotations, sample, acquired)
+        // Remember what this frame looks like, so the recorder does not take it again.
+        const sig = session.recorder ? await signature(scratch, 'capture.png') : null
+        const page = session.recorder && captured.source === 'browser' && !annotations.some(a => a.kind === 'redact') ? await currentPage() : null
+        return await keep(sid, tmp, { ...captured, videoRequestedAt, label, auto: false, sig, page })
+      })
     } finally {
-      await rm(path.join(sdir, tmp), { force: true })
+      await rm(scratch, { recursive: true, force: true })
     }
   }
 
   /**
-   * Recorder ticks may overlap: captures run in parallel, but the keep-or-drop decisions run
-   * one at a time in the order the ticks started, so each capture is compared with the frame
-   * kept just before it and frames land in capture order even when a later capture returns
-   * first. `decided` is the tail of that queue.
+   * Recorder ticks may overlap. Queue their decisions when the screenshot response
+   * arrives, rather than when the request starts, so ordinary static-page overlap
+   * still deduplicates and an acquisition that overtakes another cannot reorder it.
    */
   let decided: Promise<void> = Promise.resolve()
+  function reserveDecision() {
+    const previous = decided
+    let release!: () => void
+    const mine = new Promise<void>(r => { release = r })
+    decided = previous.then(() => mine)
+    return { previous, release }
+  }
 
   async function autoSnap(o: { source?: CaptureSource } = {}): Promise<AutoSnapResult> {
-    const at = now()
-    let done!: () => void
-    const mine = new Promise<void>((r) => (done = r))
-    const myTurn = decided
-    decided = myTurn.then(() => mine)
-    let turnTaken = false
-    const takeTurn = async () => {
-      await myTurn
-      turnTaken = true
-    }
-    let tmpPath: string | null = null
+    let turn: ReturnType<typeof reserveDecision> | undefined
+    let scratch: string | null = null
     try {
       const id = await activeId()
       const stored = id ? await readSession(id) : null
       if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
       const source = o.source ?? stored.recorder?.source ?? 'auto'
       if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
-      const sdir = sessionDir(id)
-      const tmp = tickName()
-      tmpPath = path.join(sdir, tmp)
-      const used = await captureAny(source, tmpPath, undefined)
-      const sig = await signature(sdir, tmp)
-      await takeTurn()
-      const last = await readFile(lastSigFile(sdir)).catch(() => null)
-      if (sig && !changed(last, sig)) return { session: live(stored), frame: null, warnings: [] }
-      let label: string | null = null
-      let page: { url: string; title: string } | null = null
-      if (used === 'browser') {
-        page = await currentPage()
-        const prev = await readJson<{ url?: string; title?: string }>(lastPageFile(sdir))
-        if (page && (!prev || prev.url !== page.url || prev.title !== page.title)) {
-          label = page.title.replace(/\s+/g, ' ').trim().slice(0, 200) || null
+      scratch = await captureScratch()
+      const tmp = path.join(scratch, 'capture.png')
+      const captureDir = scratch
+      return await withCapturePending(id, tmp, async (sample, acquired) => {
+        const videoRequestedAt = stored.video || stored.captureMode === 'video' ? now() : undefined
+        const captured = await captureFrame(source, tmp, undefined, stored.annotations ?? [], () => {
+          const at = sample()
+          // A failed browser attempt may fall back to a window. Release its old
+          // position and reserve at the successful source's acquisition response.
+          turn?.release()
+          turn = reserveDecision()
+          return at
+        }, acquired)
+        const sig = await signature(captureDir, 'capture.png')
+        await turn?.previous
+        let page: { url: string; title: string } | null = null
+        if (captured.source === 'browser' && !stored.annotations?.some(a => a.kind === 'redact')) {
+          const dropped = await dropBeforePage(id, tmp, captured.at, sig)
+          if (dropped) return dropped
+          page = await currentPage()
         }
-      }
-      return await keep(id, tmp, { at, label, source: used, auto: true, sig, page })
+        return await keep(id, tmp, { ...captured, videoRequestedAt, label: null, auto: true, sig, page })
+      })
     } finally {
-      if (tmpPath) await rm(tmpPath, { force: true })
-      // A tick that failed early still waits its turn, so the queue keeps its order.
-      if (!turnTaken) await myTurn
-      done()
+      try {
+        if (scratch) await rm(scratch, { recursive: true, force: true })
+      } finally {
+        // Even a failed capture releases any acquisition slot it reserved.
+        turn?.release()
+      }
     }
   }
 
@@ -909,7 +1098,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
    */
   async function cutVideo(
     video: VideoRecording,
-    frames: Frame[],
+    captures: Frame[],
     sdir: string,
     maxWidth: number
   ): Promise<{ ok: true; mp4: MediaInfo; gif: MediaInfo; warnings: string[] } | { ok: false; reason: string }> {
@@ -932,6 +1121,10 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     } catch (err) {
       return { ok: false, reason: `the recording is missing or unreadable (${msg(err)})` }
     }
+    // Video search offsets, cut bounds and subtitle starts have always used request
+    // times. Keep that timeline independent of still GIF acquisition ordering.
+    const frames = captures.map(f => ({ ...f, at: f.videoRequestedAt ?? f.at }))
+      .sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
     const endAt = now()
     const sizes = await Promise.all(frames.map(async (f) => pngSize(await readFile(path.join(sdir, f.file)).catch(() => new Uint8Array()))))
     const m = locateMoments(frames, (i) => sizes[i], video.startedAt, endAt)
@@ -982,6 +1175,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   async function finish(o: FinishOptions = {}): Promise<Proof> {
+    // Sweep dead owners even when validation/no-frames/missing ffmpeg prevents encoding.
+    await scrubAbandonedCaptures()
     const opt = finishOptions(o)
     const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
     const before = await active()
@@ -1139,14 +1334,19 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         const base = `cap-${String(i + 1).padStart(3, '0')}`
         const leftFile = left ? `${base}-left.txt` : null
         const rightFile = `${base}-right.txt`
-        if (captions) {
-          if (leftFile) await writeFile(path.join(sdir, leftFile), left)
-          await writeFile(path.join(sdir, rightFile), clockText(f.at))
-        }
+        let font: Awaited<ReturnType<typeof prepareDrawtextFont>> | undefined
         try {
-          const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile } : null })
+          if (captions) {
+            if (leftFile) {
+              await writeFile(path.join(sdir, leftFile), left)
+              font = await prepareDrawtextFont(run, sdir, left)
+            }
+            await writeFile(path.join(sdir, rightFile), clockText(f.at))
+          }
+          const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile, leftFontOption: font?.option } : null })
           return await run(ffmpegBin, args, { cwd: sdir, timeoutMs: 60_000 })
         } finally {
+          await font?.cleanup?.()
           if (leftFile) await rm(path.join(sdir, leftFile), { force: true })
           await rm(path.join(sdir, rightFile), { force: true })
         }
@@ -1161,7 +1361,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         r0 = await prepare(frames[0], 0)
       }
       if (r0.code !== 0) throw failed(r0, 0)
-      const rest = await pool(frames.slice(1), 4, (f, i) => prepare(f, i + 1))
+      const rest = await pool(frames.slice(1), 4, async (f, i) => {
+        try {
+          return await prepare(f, i + 1)
+        } catch (err) {
+          // Let all concurrent preparers reach their cleanup before a failure can be retried.
+          return { code: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }
+        }
+      })
       rest.forEach((r, i) => {
         if (r.code !== 0) throw failed(r, i + 1)
       })
@@ -1184,7 +1391,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         const pointer = session.pointer.filter((e) => e.at >= session.startedAt)
         const drawCursor =
           opt.cursor && frames.every((f) => f.source === 'browser') && pointer.some((e) => e.kind === 'click' || e.kind === 'input')
-        const plan = drawCursor ? cursorPlan(pointer, (t) => eventGifTime(t, ats, durations, starts), { ...size, total }) : null
+        const acquired = frames.map(f => f.timing === 'acquisition')
+        const plan = drawCursor ? cursorPlan(pointer, (t) => eventGifTime(t, ats, durations, starts, acquired), { ...size, total }) : null
         const list = entries(durations, plan ? motionIntervals(plan) : [])
         await writeFile(path.join(sdir, 'timeline.ffconcat'), concatList(list, (i) => preparedName(i + 1)))
         const overlays: string[] = []
