@@ -2,6 +2,9 @@
 // The file system under `<root>/.orca/gif-proofs/` is the only state; every method re-reads
 // it, so the CLI and the worker never disagree. `run` is the one seam (real or fake).
 
+import { type Annotation, parseAnnotations } from './annotations.ts'
+import { prepareDrawtextFont, renderAnnotations } from './annotation-render.ts'
+import { captureAnnotatedBrowser } from './annotation-browser.ts'
 import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomBytes } from 'node:crypto'
@@ -463,7 +466,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   async function start(o: StartOptions = {}): Promise<Session> {
     if (o.video && !o.auto) throw new ProofError('invalid', 'Video recording needs the automatic recorder, not a manual session')
-    const settings = o.auto ? recorderSettings(o) : null
+    const annotations = o.annotations && parseAnnotations(o.annotations)
+    if (annotations && o.video) throw new ProofError('invalid', 'Annotations require still-frame capture. Start without --video.')
+    if (o.source === 'window' && annotations?.some(a => a.selector)) throw new ProofError('invalid', 'Selector annotations require a browser tab')
+    const annotatedSource = o.source === 'window' ? 'window' : 'browser'
+    const settings = o.auto ? recorderSettings(annotations ? { ...o, source: annotatedSource } : o) : null
     const current = await active()
     if (current && !o.force) {
       throw new ProofError(
@@ -483,6 +490,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       startedAt,
       worktree: root,
       branch: await branch(),
+      ...(o.auto && { captureMode: o.video ? 'video' as const : 'automatic' as const }),
+      ...(annotations && { annotations, annotationSource: annotatedSource }),
       frames: [],
       recorder: null,
       pointer: [],
@@ -608,6 +617,25 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return source
   }
 
+  /** An annotated auto source stays on the browser even when capture fails. */
+  async function captureFrame(source: CaptureSource, dest: string, file: string | undefined, annotations: Annotation[]) {
+    if (!annotations.length) return captureAny(source, dest, file)
+    const env = { run, root, orcaBin, ffmpegBin, pluginKey }
+    try {
+      if (annotations.some(a => a.selector)) {
+        if (source !== 'auto' && source !== 'browser') throw new ProofError('invalid', 'Selector annotations require a browser tab')
+        await captureAnnotatedBrowser(env, dest, annotations)
+        return 'browser' as const
+      }
+      const used = await captureAny(source === 'auto' ? 'browser' : source, dest, file)
+      await renderAnnotations(env, dest, annotations)
+      return used
+    } catch (err) {
+      if (err instanceof ProofError) throw err
+      throw new ProofError('capture_failed', (err as Error).message)
+    }
+  }
+
   /**
    * The change signature of a captured PNG: its size (8 bytes) and a SIG_WIDTH x SIG_HEIGHT
    * grey thumbnail from ffmpeg; without ffmpeg, a SHA-256 of the file (exact match only).
@@ -704,15 +732,26 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       if (!o.autoStart) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
       session = await start()
     }
+    const step = o.annotations ? parseAnnotations(o.annotations) : []
+    if (step.length && (session.captureMode === 'video' || session.video)) throw new ProofError('invalid', 'Annotations require still-frame capture')
+    if (step.some(a => a.kind === 'redact') && (session.captureMode === 'automatic' || session.recorder || session.recorderStopped)) {
+      throw new ProofError('invalid', 'Set automatic redactions on start so every capture is protected')
+    }
+    const annotations = [...(session.annotations ?? []), ...step]
+    const effectiveSource = source === 'auto' && session.annotationSource ? session.annotationSource : source
+    if (session.captureMode === 'automatic' && session.annotations?.some(a => a.kind === 'redact') &&
+        effectiveSource !== session.annotationSource) {
+      throw new ProofError('invalid', 'Use the recording source for this redacted session so the mask stays in its coordinate space')
+    }
     const sid = session.id
     const sdir = sessionDir(sid)
     const tmp = tickName()
     const at = now()
     try {
-      const used = await captureAny(source, path.join(sdir, tmp), file)
+      const used = await captureFrame(effectiveSource, path.join(sdir, tmp), file, annotations)
       // Remember what this frame looks like, so the recorder does not take it again.
       const sig = session.recorder ? await signature(sdir, tmp) : null
-      const page = session.recorder && used === 'browser' ? await currentPage() : null
+      const page = session.recorder && used === 'browser' && !annotations.some(a => a.kind === 'redact') ? await currentPage() : null
       return await keep(sid, tmp, { at, label, source: used, auto: false, sig, page })
     } finally {
       await rm(path.join(sdir, tmp), { force: true })
@@ -748,14 +787,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       const sdir = sessionDir(id)
       const tmp = tickName()
       tmpPath = path.join(sdir, tmp)
-      const used = await captureAny(source, tmpPath, undefined)
+      const used = await captureFrame(source, tmpPath, undefined, stored.annotations ?? [])
       const sig = await signature(sdir, tmp)
       await takeTurn()
       const last = await readFile(lastSigFile(sdir)).catch(() => null)
       if (sig && !changed(last, sig)) return { session: live(stored), frame: null, warnings: [] }
       let label: string | null = null
       let page: { url: string; title: string } | null = null
-      if (used === 'browser') {
+      if (used === 'browser' && !stored.annotations?.some(a => a.kind === 'redact')) {
         page = await currentPage()
         const prev = await readJson<{ url?: string; title?: string }>(lastPageFile(sdir))
         if (page && (!prev || prev.url !== page.url || prev.title !== page.title)) {
@@ -1139,14 +1178,19 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         const base = `cap-${String(i + 1).padStart(3, '0')}`
         const leftFile = left ? `${base}-left.txt` : null
         const rightFile = `${base}-right.txt`
-        if (captions) {
-          if (leftFile) await writeFile(path.join(sdir, leftFile), left)
-          await writeFile(path.join(sdir, rightFile), clockText(f.at))
-        }
+        let font: Awaited<ReturnType<typeof prepareDrawtextFont>> | undefined
         try {
-          const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile } : null })
+          if (captions) {
+            if (leftFile) {
+              await writeFile(path.join(sdir, leftFile), left)
+              font = await prepareDrawtextFont(run, sdir, left)
+            }
+            await writeFile(path.join(sdir, rightFile), clockText(f.at))
+          }
+          const args = prepareArgs({ input: f.file, output: preparedName(i + 1), ...size, caption: captions ? { leftFile, rightFile, leftFontOption: font?.option } : null })
           return await run(ffmpegBin, args, { cwd: sdir, timeoutMs: 60_000 })
         } finally {
+          await font?.cleanup?.()
           if (leftFile) await rm(path.join(sdir, leftFile), { force: true })
           await rm(path.join(sdir, rightFile), { force: true })
         }

@@ -65,7 +65,7 @@ export function prepareArgs(o: {
   output: string
   width: number
   height: number
-  caption: { leftFile: string | null; rightFile: string } | null
+  caption: { leftFile: string | null; rightFile: string; leftFontOption?: string } | null
 }): string[] {
   const { width: w, height: h } = o
   const fit = `scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=${BAR_COLOR},setsar=1`
@@ -75,7 +75,7 @@ export function prepareArgs(o: {
     const y = `h-${bar}+(${bar}-lh)/2`
     const common = `fontsize=${fontSize}:expansion=none:y_align=font:y=${y}`
     parts.push(`pad=iw:ih+${bar}:0:0:color=${BAR_COLOR}`)
-    if (o.caption.leftFile) parts.push(`drawtext=textfile=${o.caption.leftFile}:${common}:fontcolor=${TEXT_COLOR}:x=${pad}`)
+    if (o.caption.leftFile) parts.push(`drawtext=textfile=${o.caption.leftFile}:${common}${o.caption.leftFontOption ?? ''}:fontcolor=${TEXT_COLOR}:x=${pad}`)
     parts.push(`drawtext=textfile=${o.caption.rightFile}:${common}:fontcolor=${MUTED_COLOR}:x=w-tw-${pad}`)
   }
   // One pixel format for every frame: the concat demuxer fails on a mix (a grey PNG among RGB ones).

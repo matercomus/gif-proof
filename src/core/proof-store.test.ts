@@ -741,3 +741,135 @@ test('review 3: --out outside the worktree is refused; a sidecar copy outside it
     await outside.cleanup()
   }
 })
+
+test('CJK caption font files survive concurrent preparation but not failure or retry', async () => {
+  let source = ''
+  let failPalette = true
+  let concurrent = 0
+  let peak = 0
+  const used = new Set<string>()
+  const t = await setup({
+    override: async (c) => {
+      if (c.cmd === 'fc-match') return { code: 0, stdout: source, stderr: '' }
+      const vf = c.args[c.args.indexOf('-vf') + 1] ?? ''
+      if (c.cmd === 'ffmpeg' && vf.includes('drawtext')) {
+        const font = /:fontfile=([^:]+):/.exec(vf)?.[1]
+        assert.ok(font && /^\.drawtext-font-[A-Za-z0-9]+\/face$/.test(font), vf)
+        assert.ok(!used.has(font), 'each frame has an independent font scratch path')
+        used.add(font)
+        assert.ok(!vf.includes(source) && !vf.includes('中文'))
+        concurrent++
+        peak = Math.max(peak, concurrent)
+        // Async IO allows the other frame workers to prepare their own links concurrently.
+        assert.equal(await readFile(path.join(c.cwd!, font), 'utf8'), 'fake font')
+        const output = c.args.at(-1)!
+        const label = output.replace(/\.png$/, '-left.txt')
+        assert.match(await readFile(path.join(c.cwd!, label), 'utf8'), /^0[1-5] · 中文 login$/)
+        concurrent--
+      }
+      if (c.cmd === 'ffmpeg' && vf.includes('palettegen')) {
+        assert.ok(!(await readdir(c.cwd!)).some(n => n.startsWith('.drawtext-font-') || /-left\.txt$|-right\.txt$/.test(n)))
+        if (failPalette) return { code: 1, stdout: '', stderr: 'palette failed' }
+      }
+    },
+  })
+  try {
+    source = path.join(t.root, "font [with space]'s.ttf")
+    await writeFile(source, 'fake font')
+    const s = await t.store.start()
+    const file = await t.png('a.png')
+    for (let i = 0; i < 5; i++) await t.store.snap({ file, label: '中文 login' })
+    await rejectsWith(t.store.finish({ fps: 1 }), 'encode_failed')
+    const sdir = path.join(t.store.dir, s.id)
+    assert.ok(!(await readdir(sdir)).some(n => n.startsWith('.drawtext-font-')))
+    assert.equal(used.size, 5)
+    assert.ok(peak > 1, 'caption preparation overlapped')
+    failPalette = false
+    await t.store.finish({ fps: 1, keepFrames: true })
+    assert.equal(used.size, 10)
+    assert.ok(!(await readdir(sdir)).some(n => n.startsWith('.drawtext-font-')))
+    assert.equal(await readFile(source, 'utf8'), 'fake font')
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('CJK font scratch is cleaned before drawtext-missing retry', async () => {
+  let source = ''
+  let withFont = 0
+  let withoutFont = 0
+  const t = await setup({
+    override: async (c) => {
+      if (c.cmd === 'fc-match') return { code: 0, stdout: source, stderr: '' }
+      if (c.cmd === 'ffmpeg' && /^cap-\d+\.png$/.test(c.args.at(-1) ?? '')) {
+        const vf = c.args[c.args.indexOf('-vf') + 1]
+        if (vf.includes('drawtext')) {
+          withFont++
+          const font = /:fontfile=([^:]+):/.exec(vf)?.[1]
+          assert.ok(font)
+          assert.equal(await readFile(path.join(c.cwd!, font), 'utf8'), 'fake font')
+          return { code: 1, stdout: '', stderr: "No such filter: 'drawtext'" }
+        }
+        withoutFont++
+        assert.ok(!(await readdir(c.cwd!)).some(n => n.startsWith('.drawtext-font-')))
+      }
+    },
+  })
+  try {
+    source = path.join(t.root, 'font.ttf')
+    await writeFile(source, 'fake font')
+    await t.store.start()
+    await t.store.snap({ file: await t.png('a.png'), label: '中文' })
+    await t.store.snap({ file: await t.png('b.png'), label: '中文' })
+    const proof = await t.store.finish({ fps: 1 })
+    assert.match(proof.warnings![0], /drawtext/)
+    assert.equal(withFont, 1)
+    assert.equal(withoutFont, 2)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('integration: fixed-rate bilingual GIF captions contain actual distinct CJK glyphs and step numbers', { skip: !realFfmpeg }, async (t) => {
+  const filters = await realRun('ffmpeg', ['-hide_banner', '-filters'])
+  const fonts = await realRun('fc-list', [':charset=4e2d 7530'])
+  if (!/^\s*\S+\s+drawtext\s/m.test(filters.stdout) || fonts.code !== 0 || !fonts.stdout.trim()) {
+    t.skip('drawtext or discoverable CJK font unavailable')
+    return
+  }
+  const { root, cleanup } = await tempRoot()
+  t.after(cleanup)
+  const source = path.join(root, 'source.png')
+  const width = 640
+  const height = 120
+  const r = await realRun('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `color=gray:s=${width}x${height}`, '-frames:v', '1', '-update', '1', source])
+  assert.equal(r.code, 0, r.stderr)
+  const store = createProofStore({ root, run: realRun, now: () => T0, ffmpegBin: 'ffmpeg' })
+  async function render(label: string) {
+    await store.start()
+    await store.snap({ file: source, label })
+    const proof = await store.finish({ fps: 1 })
+    assert.equal(proof.width, width)
+    assert.ok(proof.height > height)
+    const raw = path.join(root, 'output.rgba')
+    const result = await realRun('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', proof.path, '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', raw])
+    assert.equal(result.code, 0, result.stderr)
+    const pixels = await readFile(raw)
+    const mask = (left: number, right: number) => {
+      const values: boolean[] = []
+      for (let y = height; y < proof.height; y++) {
+        for (let x = left; x < right; x++) {
+          values.push(pixels[(y * width + x) * 4] > 80)
+        }
+      }
+      return values
+    }
+    return { numberMask: mask(10, 24), labelMask: mask(35, 150) }
+  }
+  const a = await render('中 login')
+  const b = await render('田 login')
+  assert.ok(a.numberMask.some(Boolean), 'fixed-rate step number was painted')
+  assert.deepEqual(a.numberMask, b.numberMask, 'same visible step number')
+  assert.ok(a.labelMask.some(Boolean) && b.labelMask.some(Boolean))
+  assert.notDeepEqual(a.labelMask, b.labelMask, 'different CJK glyphs, not identical missing-glyph boxes')
+})

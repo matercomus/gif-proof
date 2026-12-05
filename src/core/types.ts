@@ -2,6 +2,7 @@
 // Erasable TypeScript only (no enums, namespaces or parameter properties): Node runs these
 // files with built-in type stripping and Orca transpiles them without a build step.
 
+import type { Annotation } from './annotations.ts'
 import type {
   locate,
   renderScreencast,
@@ -50,6 +51,10 @@ export type Recorder = {
 }
 
 export type Session = {
+  /** Applied to automatic and explicit captures before the frames enter the timeline. */
+  annotations?: Annotation[]
+  captureMode?: 'automatic' | 'video'
+  annotationSource?: 'browser' | 'window'
   id: string
   startedAt: number
   /** Absolute worktree root. */
@@ -172,6 +177,7 @@ export type ProofErrorCode =
   | 'encode_failed'
 
 export type StartOptions = {
+  annotations?: Annotation[]
   /** Discard a session that is still recording instead of failing with `session_active`. */
   force?: boolean
   /**
@@ -194,6 +200,7 @@ export type StartOptions = {
 }
 
 export type SnapOptions = {
+  annotations?: Annotation[]
   label?: string
   source?: CaptureSource
   /** Image to copy for `source: 'file'`; giving it implies that source. */

@@ -68,6 +68,29 @@ test('--help and --version', async () => {
   }
 })
 
+test('annotation policy is validated before a recorder starts or an existing session is replaced', async () => {
+  const t = await cli()
+  try {
+    const mask = JSON.stringify({ kind: 'redact', box: { x: 1, y: 1, width: 20, height: 20 } })
+    const { body } = await t.json('start', '--annotations', mask)
+    assert.equal(body.result.recorder.source, 'browser')
+    for (const opts of [
+      ['--annotations', mask, '--video'],
+      ['--annotations', '{'],
+      ['--annotations', mask, '--annotations', mask],
+      ['--annotations', '{"kind":"redact","selector":"input"}', '--source', 'window'],
+    ]) assert.equal((await t.call('start', '--force', ...opts)).code, 2)
+    assert.equal((await t.json('status')).body.result.id, body.result.id)
+    assert.equal((await t.call('snap', '--annotations', mask)).code, 2)
+    assert.equal((await t.call('snap', '--source', 'window')).code, 2)
+    assert.equal((await t.call('snap')).code, 1)
+    assert.ok(!t.of('orca').some(c => c.args.includes('--window')), 'an annotated capture cannot fall back to the window')
+    assert.equal((await t.json('status')).body.result.frames.length, 0)
+  } finally {
+    await t.cleanup()
+  }
+})
+
 test('start, snap, status, finish, list, remove with --json shapes', async () => {
   const t = await cli()
   try {
