@@ -36,6 +36,8 @@ export type Frame = {
   at: number
   /** New stills use the acquisition-response clock; absent in legacy start-clock frames. */
   timing?: 'acquisition'
+  /** Video crop verification and cutting use the start of the screenshot request. */
+  videoRequestedAt?: number
   source: Exclude<CaptureSource, 'auto'>
   /** True when the recorder took the frame on its own; false for an explicit snap. */
   auto: boolean

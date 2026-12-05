@@ -373,7 +373,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   async function readSession(id: string): Promise<Session | null> {
     const s = await readJson<Session>(sessionFile(id))
     if (!s || !Array.isArray(s.frames)) return null
-    const frames = s.frames.map((f) => ({ file: f.file, label: f.label ?? null, at: f.at, ...(f.timing === 'acquisition' && { timing: f.timing }), source: f.source, auto: f.auto === true }))
+    const frames = s.frames.map((f) => ({
+      file: f.file, label: f.label ?? null, at: f.at, source: f.source, auto: f.auto === true,
+      ...(f.timing === 'acquisition' && { timing: f.timing }),
+      ...(f.videoRequestedAt !== undefined && { videoRequestedAt: f.videoRequestedAt }),
+    }))
     return { ...s, frames, recorder: s.recorder ?? null, pointer: Array.isArray(s.pointer) ? s.pointer : [], video: s.video ?? null }
   }
 
@@ -577,8 +581,9 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         const dest = path.join(sdir, `confirm-${randomBytes(3).toString('hex')}.png`)
         const sources: Exclude<CaptureSource, 'auto'>[] = settings.source === 'auto' ? ['browser', 'window'] : [settings.source]
         for (const src of sources) {
-          let at: number | undefined
-          if ((await captureFrom(src, dest, undefined, () => { at = now() })).ok && at !== undefined) return { file: dest, at }
+          // The screencast locator searches offsets from the request start.
+          const at = now()
+          if ((await captureFrom(src, dest, undefined)).ok) return { file: dest, at }
         }
         return null
       }
@@ -771,6 +776,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   type KeepInput = {
+    videoRequestedAt?: number
     at: number
     label: string | null
     source: Exclude<CaptureSource, 'auto'>
@@ -841,7 +847,10 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       // signature for the old latest frame could incorrectly discard the next capture.
       if (isNewest) await rm(lastSigFile(sdir), { force: true })
       await rename(tmp, path.join(sdir, name))
-      const frame: Frame = { file: name, label, at: k.at, timing: 'acquisition', source: k.source, auto: k.auto }
+      const frame: Frame = {
+        file: name, label, at: k.at, timing: 'acquisition', source: k.source, auto: k.auto,
+        ...(k.videoRequestedAt !== undefined && { videoRequestedAt: k.videoRequestedAt }),
+      }
       s.frames = [...s.frames, frame].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
       await writeJsonAtomic(sessionFile(sid), s)
       if (isNewest) {
@@ -883,11 +892,12 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const tmp = path.join(scratch, 'capture.png')
     try {
       return await withCapturePending(sid, tmp, async (sample, acquired) => {
+        const videoRequestedAt = session.video || session.captureMode === 'video' ? now() : undefined
         const captured = await captureFrame(effectiveSource, tmp, file, annotations, sample, acquired)
         // Remember what this frame looks like, so the recorder does not take it again.
         const sig = session.recorder ? await signature(scratch, 'capture.png') : null
         const page = session.recorder && captured.source === 'browser' && !annotations.some(a => a.kind === 'redact') ? await currentPage() : null
-        return await keep(sid, tmp, { ...captured, label, auto: false, sig, page })
+        return await keep(sid, tmp, { ...captured, videoRequestedAt, label, auto: false, sig, page })
       })
     } finally {
       await rm(scratch, { recursive: true, force: true })
@@ -921,6 +931,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       const tmp = path.join(scratch, 'capture.png')
       const captureDir = scratch
       return await withCapturePending(id, tmp, async (sample, acquired) => {
+        const videoRequestedAt = stored.video || stored.captureMode === 'video' ? now() : undefined
         const captured = await captureFrame(source, tmp, undefined, stored.annotations ?? [], () => {
           const at = sample()
           // A failed browser attempt may fall back to a window. Release its old
@@ -937,7 +948,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
           if (dropped) return dropped
           page = await currentPage()
         }
-        return await keep(id, tmp, { ...captured, label: null, auto: true, sig, page })
+        return await keep(id, tmp, { ...captured, videoRequestedAt, label: null, auto: true, sig, page })
       })
     } finally {
       try {
@@ -1087,7 +1098,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
    */
   async function cutVideo(
     video: VideoRecording,
-    frames: Frame[],
+    captures: Frame[],
     sdir: string,
     maxWidth: number
   ): Promise<{ ok: true; mp4: MediaInfo; gif: MediaInfo; warnings: string[] } | { ok: false; reason: string }> {
@@ -1110,6 +1121,10 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     } catch (err) {
       return { ok: false, reason: `the recording is missing or unreadable (${msg(err)})` }
     }
+    // Video search offsets, cut bounds and subtitle starts have always used request
+    // times. Keep that timeline independent of still GIF acquisition ordering.
+    const frames = captures.map(f => ({ ...f, at: f.videoRequestedAt ?? f.at }))
+      .sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
     const endAt = now()
     const sizes = await Promise.all(frames.map(async (f) => pngSize(await readFile(path.join(sdir, f.file)).catch(() => new Uint8Array()))))
     const m = locateMoments(frames, (i) => sizes[i], video.startedAt, endAt)
