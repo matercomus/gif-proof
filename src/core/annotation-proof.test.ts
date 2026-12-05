@@ -46,10 +46,11 @@ test('every decoded GIF frame protects the same region through automatic snaps, 
         ev: [{ k: 'click', x: 100, y: 65, t: at }] } }),
     } : undefined,
   })
+  let recorderAlive = true
   const store = createProofStore({
     root, now: () => at, orcaBin: 'orca', ffmpegBin: 'ffmpeg',
     run: (cmd, args, opts) => cmd === 'ffmpeg' ? realRun(cmd, args, opts) : fixture.run(cmd, args, opts),
-    spawnRecorder: () => 10, isAlive: () => true, stopProcess: async () => {},
+    spawnRecorder: () => 10, isAlive: () => recorderAlive, stopProcess: async () => { recorderAlive = false },
   })
   const session = await store.start({ auto: true, annotations: [{ kind: 'redact', box }] })
   assert.ok((await store.autoSnap()).frame)

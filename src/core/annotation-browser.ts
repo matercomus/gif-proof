@@ -271,8 +271,15 @@ async function verifyMarker(env: CaptureEnv, file: string, dir: string, plan: Pl
   }
 }
 
-/** A fresh browser-only capture; no unverified screenshot is published to dest. */
-export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, annotations: Annotation[]): Promise<void> {
+/** A fresh browser-only capture; returns the instant the screenshot was acquired, after
+ * the page lease was acquired and before copying, verification, rendering and cleanup. */
+export async function captureAnnotatedBrowser(
+  env: CaptureEnv,
+  dest: string,
+  annotations: Annotation[],
+  now = Date.now,
+  acquired?: (at: number) => Promise<void>,
+): Promise<number> {
   const dir = await mkdtemp(path.join(path.dirname(dest), '.annotation-'))
   try {
     const frame = path.join(dir, 'frame.png')
@@ -283,6 +290,7 @@ export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, ann
     const state = `window[${JSON.stringify(plan.key)}]`
     let snapshot: Snapshot
     let resolved: Annotation[]
+    let capturedAt: number
     try {
       // A lease in the pinned document serializes independent CLI processes without
       // stale filesystem locks. Abandoned leases expire and restore the DOM.
@@ -302,6 +310,7 @@ export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, ann
         throw new Error('Invalid annotation geometry')
       }
       const shot = await orca(env, ['screenshot', '--page', page])
+      capturedAt = now()
       const source = [shot.path, shot.file, shot.screenshotPath, shot.filePath].find((value): value is string => typeof value === 'string')
       if (!source) throw new Error('Orca screenshot returned no file')
       try {
@@ -321,8 +330,10 @@ export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, ann
       // Once the screenshot is verified, restore the page before potentially slow rendering.
       if (await evaluate(env, page, `(${state}?.cleanup(), true)`) !== true) throw new Error('Could not restore browser annotation state')
     }
-    await renderAnnotations(env, frame, resolved)
+    await acquired?.(capturedAt)
+    await renderAnnotations(env, frame, resolved, { discardSource: true })
     await rename(frame, dest)
+    return capturedAt
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

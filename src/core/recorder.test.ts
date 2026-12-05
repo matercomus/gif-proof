@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { readFile, rm, writeFile } from 'node:fs/promises'
+import { readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, defaultIsAlive, defaultStopProcess, ProofError } from './proof-store.ts'
 import { POINTER_EVERY_MS, recordLoop, stopReason, type RecordSettings } from './recorder.ts'
@@ -88,15 +88,20 @@ test('autoSnap keeps the first frame, drops an unchanged one, keeps a changed on
   let next = shot(0)
   const t = await setup({ browserImage: () => next, page: () => null })
   try {
-    await t.store.start()
+    const session = await t.store.start()
     const r1 = await t.store.autoSnap()
     assert.equal(r1.frame?.file, 'frame-001.png')
     assert.equal(r1.frame?.auto, true)
     assert.equal(r1.frame?.source, 'browser')
     next = shot(MIN_CELLS - 1) // a caret blink
+    const pageCalls = t.calls.filter(c => c.cmd === 'orca' && c.args[0] === 'tab').length
+    const sessionFile = path.join(t.store.dir, session.id, 'session.json')
+    const inode = (await stat(sessionFile)).ino
     const r2 = await t.store.autoSnap()
     assert.equal(r2.frame, null)
     assert.equal(r2.session.frames.length, 1)
+    assert.equal(t.calls.filter(c => c.cmd === 'orca' && c.args[0] === 'tab').length, pageCalls, 'dedup skips page query')
+    assert.equal((await stat(sessionFile)).ino, inode, 'dedup does not rewrite session metadata')
     next = shot(MIN_CELLS + 20) // a toast
     const r3 = await t.store.autoSnap()
     assert.equal(r3.frame?.file, 'frame-002.png')

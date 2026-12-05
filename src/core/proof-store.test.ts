@@ -207,9 +207,10 @@ test('auto: falls back to window when the browser has no tab', async () => {
     assert.equal(r.frame.source, 'window')
     const orca = t.of('orca').map((c) => c.args)
     assert.equal(orca[0][0], 'screenshot')
-    const sdir = path.join(t.store.dir, r.session.id)
     assert.deepEqual(orca[1].slice(0, 5), ['plugin', 'shot', 'local.agent-gif-proof', '--window', '--out'])
-    assert.match(orca[1][5], new RegExp(`^${sdir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/tick-[0-9a-f]+\\.png$`))
+    const relative = path.relative(t.store.dir, orca[1][5]).split(path.sep)
+    assert.match(relative[0], new RegExp(`^\\.capture-${process.pid}-[A-Za-z0-9]{6}$`))
+    assert.deepEqual(relative.slice(1), ['capture.png'])
     assert.equal(orca[1][6], '--json')
   } finally {
     await t.cleanup()

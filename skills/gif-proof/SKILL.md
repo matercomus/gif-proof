@@ -36,7 +36,7 @@ orca-gif-proof finish
 
 On `start`, annotations apply to every automatic and explicit capture. On `snap`, they apply to that single captured step. For hand-paced steps, use `start --manual`. Automatic redaction must be set on `start`. Annotated proofs use still captures and support the usual cursor animation in automatic sessions. For browser selectors, keep each target visible and let layout settle before snapping. A failed selector capture discards the frame. For redaction inside a modal or a tiny field, use a box on a manual snap and recheck its position after each layout change.
 
-For a fixed area on a screenshot, replace `"selector":"#total"` with `"box":{"x":24,"y":80,"width":200,"height":46}`. Coordinates are pixels from the top left of the original capture, before GIF resizing. Selectors work in the browser tab. File and window captures take boxes.
+For a fixed area on a screenshot, replace `"selector":"#total"` with `"box":{"x":24,"y":80,"width":200,"height":46}`. Coordinates are pixels from the top left of the original capture, before GIF resizing. Selectors work in the browser tab. File and window captures take boxes. A box masks the saved proof frame after capture. Treat the original screenshot as sensitive, including any source image you supply with `--file`.
 
 ## Example
 

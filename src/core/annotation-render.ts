@@ -143,10 +143,13 @@ async function labelFilter(env: CaptureEnv, dir: string, a: Annotation, rect: Re
 }
 
 /**
- * Replace the temporary capture only after every annotation has rendered successfully.
+ * Publish the rendered PNG only after every annotation has succeeded. Standalone callers
+ * retain their input on failure; capture-owned staging files may be discarded after decoding.
  * RGB-space painting avoids YUV chroma bleeding and preserves exact neighbouring pixels.
  */
-export async function renderAnnotations(env: CaptureEnv, png: string, annotations: Annotation[]): Promise<void> {
+export async function renderAnnotations(
+  env: CaptureEnv, png: string, annotations: Annotation[], opts: { discardSource?: boolean } = {}
+): Promise<void> {
   if (annotations.length === 0) return
   const input = path.resolve(png)
   const size = pngSize(await readFile(input))
@@ -163,6 +166,10 @@ export async function renderAnnotations(env: CaptureEnv, png: string, annotation
     const pixels = await readFile(path.join(dir, 'pixels.rgba'))
     if (pixels.length !== width * height * 4) throw new Error('Annotation image dimensions changed while decoding')
     await rm(path.join(dir, 'pixels.rgba'))
+    // A capture-owned PNG is disposable. Once decoded, do not keep an undecorated
+    // copy on disk while painting or invoking slow text/font filters. Standalone
+    // callers still get the original unchanged on a rendering failure.
+    if (opts.discardSource) await rm(input)
     dimOutside(pixels, width, height, entries.filter(({ a }) => a.kind === 'highlight' && a.style === 'spotlight').map(({ rect }) => rect))
     for (const { a, rect } of entries) {
       if (a.kind === 'outline') paint(pixels, width, rect, 'outline')

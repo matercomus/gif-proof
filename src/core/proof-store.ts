@@ -8,7 +8,7 @@ import { captureAnnotatedBrowser } from './annotation-browser.ts'
 import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomBytes } from 'node:crypto'
-import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   CaptureSource,
@@ -365,18 +365,23 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return a && typeof a.sessionId === 'string' && NAME_RE.test(a.sessionId) ? a.sessionId : null
   }
 
+  // A pending annotated capture may depict a change between two otherwise identical
+  // frames. Across processes, don't discard a possible return transition until it settles.
+  type StoredSession = Session & { pendingAnnotations?: { token: string; pid: number; at?: number }[] }
+
   /** session.json as stored: `recorder` is whatever was last written, alive or not. */
-  async function readSession(id: string): Promise<Session | null> {
-    const s = await readJson<Session>(sessionFile(id))
+  async function readSession(id: string): Promise<StoredSession | null> {
+    const s = await readJson<StoredSession>(sessionFile(id))
     if (!s || !Array.isArray(s.frames)) return null
     const frames = s.frames.map((f) => ({ file: f.file, label: f.label ?? null, at: f.at, source: f.source, auto: f.auto === true }))
     return { ...s, frames, recorder: s.recorder ?? null, pointer: Array.isArray(s.pointer) ? s.pointer : [], video: s.video ?? null }
   }
 
   /** The stored session with `recorder` cleared unless its process is alive. */
-  function live(s: Session): Session {
-    const r = s.recorder
-    return { ...s, recorder: r && r.pid > 0 && isAlive(r.pid) ? r : null }
+  function live(s: StoredSession): Session {
+    const { pendingAnnotations: _, ...session } = s
+    const r = session.recorder
+    return { ...session, recorder: r && r.pid > 0 && isAlive(r.pid) ? r : null }
   }
 
   async function active(): Promise<Session | null> {
@@ -387,7 +392,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   /** Changes session.json under the session lock; null when the session is gone. */
-  async function updateSession(id: string, fn: (s: Session) => void): Promise<Session | null> {
+  async function updateSession(id: string, fn: (s: StoredSession) => void): Promise<StoredSession | null> {
     if (!(await exists(sessionDir(id)))) return null
     return withLock(sessionDir(id), async () => {
       const s = await readSession(id)
@@ -398,12 +403,46 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     })
   }
 
+  /** Every still capture owns a private scratch directory, outside its session folder.
+   * Its owner PID lets another command remove abandoned captures without racing a
+   * live explicit snap (including one that outlives the session). mkdtemp uses 0700.
+   */
+  async function captureScratch(): Promise<string> {
+    return mkdtemp(path.join(dir, `.capture-${process.pid}-`))
+  }
+
+  async function entriesIfPresent(folder: string): Promise<string[]> {
+    try {
+      return await readdir(folder)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return []
+      throw err
+    }
+  }
+
+  async function scrubAbandonedCaptures(): Promise<void> {
+    for (const name of await entriesIfPresent(dir)) {
+      const owner = /^\.capture-(\d+)-[A-Za-z0-9]{6}$/.exec(name)
+      if (!owner) continue
+      const pid = Number(owner[1])
+      if (pid > 0 && pid !== process.pid && !isAlive(pid)) {
+        await rm(path.join(dir, name), { recursive: true, force: true })
+      }
+    }
+  }
+
   /** Stops a session's recorder, when one runs, and waits for it to exit. */
   async function stopRecorder(id: string | null): Promise<void> {
-    if (!id) return
-    const s = await readSession(id)
+    const s = id ? await readSession(id) : null
     const pid = s?.recorder?.pid
-    if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
+    try {
+      if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
+    } finally {
+      await scrubAbandonedCaptures()
+    }
+    if (pid && pid > 0 && pid !== process.pid && isAlive(pid) && s?.annotations?.some(a => a.kind === 'redact')) {
+      throw new ProofError('invalid', 'The redacted recorder did not stop; retry after it has exited')
+    }
   }
 
   /** The screen recording's handle, for `screencast.ts`. */
@@ -589,8 +628,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   /** Captures into `dest` from one concrete source. */
-  async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined): Promise<CaptureOutcome> {
-    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey }
+  async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined, acquired?: () => void): Promise<CaptureOutcome> {
+    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired }
     try {
       if (source === 'browser') return await captureBrowser(env, dest)
       if (source === 'window') return await captureWindow(env, dest)
@@ -601,15 +640,15 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   /** Captures into `dest`; `auto` tries the browser, then the window. Throws on failure. */
-  async function captureAny(source: CaptureSource, dest: string, file: string | undefined): Promise<Exclude<CaptureSource, 'auto'>> {
+  async function captureAny(source: CaptureSource, dest: string, file: string | undefined, acquired?: () => void): Promise<Exclude<CaptureSource, 'auto'>> {
     if (source === 'auto') {
-      const b = await captureFrom('browser', dest, undefined)
+      const b = await captureFrom('browser', dest, undefined, acquired)
       if (b.ok) return 'browser'
-      const w = await captureFrom('window', dest, undefined)
+      const w = await captureFrom('window', dest, undefined, acquired)
       if (w.ok) return 'window'
       throw new ProofError('capture_failed', `No frame captured. Browser: ${b.reason}. Window: ${w.reason}.`, 'Save a screenshot yourself and pass it with --file <image>.')
     }
-    const r = await captureFrom(source, dest, file)
+    const r = await captureFrom(source, dest, file, acquired)
     if (!r.ok) {
       if (r.code === 'ffmpeg_missing') throw new ProofError('ffmpeg_missing', r.reason, installHint())
       throw new ProofError('capture_failed', `No frame captured from ${source}: ${r.reason}`, 'Save a screenshot yourself and pass it with --file <image>.')
@@ -617,19 +656,23 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return source
   }
 
-  /** An annotated auto source stays on the browser even when capture fails. */
-  async function captureFrame(source: CaptureSource, dest: string, file: string | undefined, annotations: Annotation[]) {
-    if (!annotations.length) return captureAny(source, dest, file)
+  /** An annotated auto source stays on the browser even when capture fails.
+   * Ordinary recorder ticks retain their request-start clock; annotated capture
+   * timestamps are taken at acquisition, after any lease wait and before rendering. */
+  async function captureFrame(source: CaptureSource, dest: string, file: string | undefined, annotations: Annotation[], requestedAt: number, acquired?: (at: number) => Promise<void>) {
+    if (!annotations.length) return { source: await captureAny(source, dest, file), at: requestedAt }
     const env = { run, root, orcaBin, ffmpegBin, pluginKey }
     try {
       if (annotations.some(a => a.selector)) {
         if (source !== 'auto' && source !== 'browser') throw new ProofError('invalid', 'Selector annotations require a browser tab')
-        await captureAnnotatedBrowser(env, dest, annotations)
-        return 'browser' as const
+        const at = await captureAnnotatedBrowser(env, dest, annotations, now, acquired)
+        return { source: 'browser' as const, at }
       }
-      const used = await captureAny(source === 'auto' ? 'browser' : source, dest, file)
-      await renderAnnotations(env, dest, annotations)
-      return used
+      let at = requestedAt
+      const used = await captureAny(source === 'auto' ? 'browser' : source, dest, file, () => { at = now() })
+      await acquired?.(at)
+      await renderAnnotations(env, dest, annotations, { discardSource: true })
+      return { source: used, at }
     } catch (err) {
       if (err instanceof ProofError) throw err
       throw new ProofError('capture_failed', (err as Error).message)
@@ -679,44 +722,125 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return null
   }
 
-  /**
-   * Turns the captured `tmp` (inside the session folder) into the next numbered frame: reserves
-   * the number, records the frame in session.json (sorted by capture time) and remembers its
-   * signature. Captions are drawn by `finish`, which knows how long each label stays.
-   */
-  async function keep(
-    sid: string,
-    tmp: string,
-    k: { at: number; label: string | null; source: Exclude<CaptureSource, 'auto'>; auto: boolean; sig: Uint8Array | null; page: { url: string; title: string } | null }
-  ): Promise<{ session: Session; frame: Frame; warnings: string[] }> {
+  function pendingAnnotations(s: StoredSession) {
+    return (s.pendingAnnotations ?? []).filter(p => defaultIsAlive(p.pid))
+  }
+
+  function setPending(s: StoredSession, pending: NonNullable<StoredSession['pendingAnnotations']>) {
+    if (pending.length) s.pendingAnnotations = pending
+    else delete s.pendingAnnotations
+  }
+
+  async function withAnnotationPending<T>(sid: string, token: string, annotations: Annotation[], fn: (acquired?: (at: number) => Promise<void>) => Promise<T>): Promise<T> {
+    if (!annotations.length) return fn()
+    const registered = await updateSession(sid, s => {
+      setPending(s, [...pendingAnnotations(s), { token, pid: process.pid }])
+    })
+    if (!registered) throw new ProofError('no_session', 'The session ended while the frame was captured')
+    let settled = false
+    try {
+      const result = await fn(async at => {
+        const updated = await updateSession(sid, s => {
+          setPending(s, pendingAnnotations(s).map(p => p.token === token ? { ...p, at } : p))
+        })
+        if (!updated) throw new ProofError('no_session', 'The session ended while the frame was captured')
+      })
+      settled = true
+      return result
+    } finally {
+      // Successful keep/drop removed this reservation under the same session lock.
+      if (!settled) await updateSession(sid, s => {
+        setPending(s, pendingAnnotations(s).filter(p => p.token !== token))
+      })
+    }
+  }
+
+  type KeepInput = {
+    at: number
+    label: string | null
+    source: Exclude<CaptureSource, 'auto'>
+    auto: boolean
+    sig: Uint8Array | null
+    page: { url: string; title: string } | null
+  }
+
+  async function dedupState(sdir: string, s: StoredSession, token: string, at: number, sig: Uint8Array | null) {
+    const latest = s.frames.at(-1)
+    const isNewest = !latest || at >= latest.at
+    const pending = pendingAnnotations(s).filter(p => p.token !== token)
+    // A proven later acquisition cannot change the interval we're deduplicating;
+    // an unknown acquisition could, as could an acquired-but-not-yet-committed frame.
+    const possiblePredecessor = pending.some(p => p.at === undefined || (p.at >= (latest?.at ?? -Infinity) && p.at < at))
+    const last = isNewest && !possiblePredecessor && sig ? await readFile(lastSigFile(sdir)).catch(() => null) : null
+    return { pending, isNewest, duplicate: !!sig && !!last && !changed(last, sig) }
+  }
+
+  async function recordDrop(sid: string, s: StoredSession, pending: NonNullable<StoredSession['pendingAnnotations']>): Promise<AutoSnapResult> {
+    if ((s.pendingAnnotations?.length ?? 0) !== pending.length) {
+      setPending(s, pending)
+      await writeJsonAtomic(sessionFile(sid), s)
+    }
+    return { session: live(s), frame: null, warnings: [] }
+  }
+
+  // Page metadata is an external CLI call. Check dedup before querying it, and
+  // recheck at commit because another process can publish a frame in between.
+  async function dropBeforePage(sid: string, token: string, at: number, sig: Uint8Array | null): Promise<AutoSnapResult | null> {
     const sdir = sessionDir(sid)
-    // Reserve the next number and move the capture in, in one step under the lock: the highest
-    // frame recorded or on disk, plus one.
-    const out = await withLock(sdir, async () => {
+    if (!(await exists(sdir))) throw new ProofError('no_session', 'The session ended while the frame was captured')
+    return withLock(sdir, async () => {
       const s = await readSession(sid)
+      if (!s) throw new ProofError('no_session', 'The session ended while the frame was captured')
+      const { pending, duplicate } = await dedupState(sdir, s, token, at, sig)
+      return duplicate ? recordDrop(sid, s, pending) : null
+    })
+  }
+
+  /**
+   * Commit keep/drop, numbering and signature/page state under the same session lock
+   * across stores. A late result still belongs at its acquisition time, but cannot
+   * replace dedup metadata for a chronologically later frame.
+   */
+  async function keep(sid: string, tmp: string, k: KeepInput & { auto: false }): Promise<SnapResult>
+  async function keep(sid: string, tmp: string, k: KeepInput & { auto: true }): Promise<AutoSnapResult>
+  async function keep(sid: string, tmp: string, k: KeepInput): Promise<AutoSnapResult> {
+    const sdir = sessionDir(sid)
+    if (!(await exists(sdir))) throw new ProofError('no_session', 'The session ended while the frame was captured')
+    return withLock(sdir, async () => {
+      const s = await readSession(sid)
+      if (!s) throw new ProofError('no_session', 'The session ended while the frame was captured')
+      const { pending, isNewest, duplicate } = await dedupState(sdir, s, tmp, k.at, k.auto ? k.sig : null)
+      // An older capture or one with an unresolved annotated predecessor cannot
+      // safely be discarded against the last committed signature.
+      if (duplicate) return recordDrop(sid, s, pending)
+      setPending(s, pending)
+      let label = k.label
+      if (k.auto && k.page) {
+        const prev = await readJson<{ url?: string; title?: string }>(lastPageFile(sdir))
+        if (!prev || prev.url !== k.page.url || prev.title !== k.page.title) {
+          label = k.page.title.replace(/\s+/g, ' ').trim().slice(0, 200) || null
+        }
+      }
       const names = await readdir(sdir).catch(() => [] as string[])
-      const nums = [...(s?.frames ?? []).map((f) => f.file), ...names]
+      const nums = [...s.frames.map((f) => f.file), ...names]
         .map((f) => /^frame-(\d+)\.png$/.exec(f)?.[1])
         .filter((x): x is string => !!x)
         .map(Number)
       const name = frameName(Math.max(0, ...nums) + 1)
-      await rename(path.join(sdir, tmp), path.join(sdir, name))
-      return name
+      // If a process stops mid-commit, a missing signature is conservative; a stale
+      // signature for the old latest frame could incorrectly discard the next capture.
+      if (isNewest) await rm(lastSigFile(sdir), { force: true })
+      await rename(tmp, path.join(sdir, name))
+      const frame: Frame = { file: name, label, at: k.at, source: k.source, auto: k.auto }
+      s.frames = [...s.frames, frame].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
+      await writeJsonAtomic(sessionFile(sid), s)
+      if (isNewest) {
+        if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => rm(lastSigFile(sdir), { force: true }).catch(() => {}))
+        if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
+      }
+      return { session: live(s), frame, warnings: [] }
     })
-    const frame: Frame = { file: out, label: k.label, at: k.at, source: k.source, auto: k.auto }
-    const updated = await updateSession(sid, (s) => {
-      s.frames = [...s.frames.filter((f) => f.file !== out), frame].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
-    })
-    if (!updated) {
-      await rm(path.join(sdir, out), { force: true })
-      throw new ProofError('no_session', 'The session ended while the frame was captured')
-    }
-    if (k.sig) await writeFile(lastSigFile(sdir), k.sig).catch(() => {})
-    if (k.page) await writeJsonAtomic(lastPageFile(sdir), k.page).catch(() => {})
-    return { session: live(updated), frame, warnings: [] }
   }
-
-  const tickName = () => `tick-${randomBytes(4).toString('hex')}.png`
 
   async function snap(o: SnapOptions = {}): Promise<SnapResult> {
     const source: CaptureSource = o.source ?? (o.file ? 'file' : 'auto')
@@ -744,17 +868,19 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       throw new ProofError('invalid', 'Use the recording source for this redacted session so the mask stays in its coordinate space')
     }
     const sid = session.id
-    const sdir = sessionDir(sid)
-    const tmp = tickName()
+    const scratch = await captureScratch()
+    const tmp = path.join(scratch, 'capture.png')
     const at = now()
     try {
-      const used = await captureFrame(effectiveSource, path.join(sdir, tmp), file, annotations)
-      // Remember what this frame looks like, so the recorder does not take it again.
-      const sig = session.recorder ? await signature(sdir, tmp) : null
-      const page = session.recorder && used === 'browser' && !annotations.some(a => a.kind === 'redact') ? await currentPage() : null
-      return await keep(sid, tmp, { at, label, source: used, auto: false, sig, page })
+      return await withAnnotationPending(sid, tmp, annotations, async acquired => {
+        const captured = await captureFrame(effectiveSource, tmp, file, annotations, at, acquired)
+        // Remember what this frame looks like, so the recorder does not take it again.
+        const sig = session.recorder ? await signature(scratch, 'capture.png') : null
+        const page = session.recorder && captured.source === 'browser' && !annotations.some(a => a.kind === 'redact') ? await currentPage() : null
+        return await keep(sid, tmp, { ...captured, label, auto: false, sig, page })
+      })
     } finally {
-      await rm(path.join(sdir, tmp), { force: true })
+      await rm(scratch, { recursive: true, force: true })
     }
   }
 
@@ -777,36 +903,36 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       await myTurn
       turnTaken = true
     }
-    let tmpPath: string | null = null
+    let scratch: string | null = null
     try {
       const id = await activeId()
       const stored = id ? await readSession(id) : null
       if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
       const source = o.source ?? stored.recorder?.source ?? 'auto'
       if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
-      const sdir = sessionDir(id)
-      const tmp = tickName()
-      tmpPath = path.join(sdir, tmp)
-      const used = await captureFrame(source, tmpPath, undefined, stored.annotations ?? [])
-      const sig = await signature(sdir, tmp)
-      await takeTurn()
-      const last = await readFile(lastSigFile(sdir)).catch(() => null)
-      if (sig && !changed(last, sig)) return { session: live(stored), frame: null, warnings: [] }
-      let label: string | null = null
-      let page: { url: string; title: string } | null = null
-      if (used === 'browser' && !stored.annotations?.some(a => a.kind === 'redact')) {
-        page = await currentPage()
-        const prev = await readJson<{ url?: string; title?: string }>(lastPageFile(sdir))
-        if (page && (!prev || prev.url !== page.url || prev.title !== page.title)) {
-          label = page.title.replace(/\s+/g, ' ').trim().slice(0, 200) || null
+      scratch = await captureScratch()
+      const tmp = path.join(scratch, 'capture.png')
+      const captureDir = scratch
+      return await withAnnotationPending(id, tmp, stored.annotations ?? [], async acquired => {
+        const captured = await captureFrame(source, tmp, undefined, stored.annotations ?? [], at, acquired)
+        const sig = await signature(captureDir, 'capture.png')
+        await takeTurn()
+        let page: { url: string; title: string } | null = null
+        if (captured.source === 'browser' && !stored.annotations?.some(a => a.kind === 'redact')) {
+          const dropped = await dropBeforePage(id, tmp, captured.at, sig)
+          if (dropped) return dropped
+          page = await currentPage()
         }
-      }
-      return await keep(id, tmp, { at, label, source: used, auto: true, sig, page })
+        return await keep(id, tmp, { ...captured, label: null, auto: true, sig, page })
+      })
     } finally {
-      if (tmpPath) await rm(tmpPath, { force: true })
-      // A tick that failed early still waits its turn, so the queue keeps its order.
-      if (!turnTaken) await myTurn
-      done()
+      try {
+        if (scratch) await rm(scratch, { recursive: true, force: true })
+      } finally {
+        // A failed capture/cleanup still waits its turn and releases the queue.
+        if (!turnTaken) await myTurn
+        done()
+      }
     }
   }
 
@@ -1021,6 +1147,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   }
 
   async function finish(o: FinishOptions = {}): Promise<Proof> {
+    // Sweep dead owners even when validation/no-frames/missing ffmpeg prevents encoding.
+    await scrubAbandonedCaptures()
     const opt = finishOptions(o)
     const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
     const before = await active()
