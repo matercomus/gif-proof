@@ -99,7 +99,8 @@ export async function prepareDrawtextFont(run: Run, dir: string, text: string): 
   // drawtext treats its font option as a family name, not a full Fontconfig pattern.
   // When available, resolve a font with the requisite glyphs using Fontconfig directly.
   // Keep the path out of the filter graph (it could contain spaces, colons or quotes).
-  const charset = [...new Set(cjk)].map(c => c.codePointAt(0)!.toString(16)).join(' ')
+  // Include Latin digits and letters too: mixed labels need one face that covers both scripts.
+  const charset = [...new Set(Array.from(text).filter(c => !/\s/u.test(c)))].map(c => c.codePointAt(0)!.toString(16)).join(' ')
   const match = await run('fc-match', ['-f', '%{file}', `${family}:charset=${charset}`], { cwd: dir, timeoutMs: 10_000 })
   const source = match.stdout.trim()
   if (match.code === 0 && path.isAbsolute(source)) {

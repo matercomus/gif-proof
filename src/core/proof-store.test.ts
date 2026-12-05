@@ -744,7 +744,7 @@ test('review 3: --out outside the worktree is refused; a sidecar copy outside it
 
 test('CJK caption font files survive concurrent preparation but not failure or retry', async () => {
   let source = ''
-  let failPalette = true
+  let failFrame = true
   let concurrent = 0
   let peak = 0
   const used = new Set<string>()
@@ -766,10 +766,10 @@ test('CJK caption font files survive concurrent preparation but not failure or r
         const label = output.replace(/\.png$/, '-left.txt')
         assert.match(await readFile(path.join(c.cwd!, label), 'utf8'), /^0[1-5] · 中文 login$/)
         concurrent--
+        if (failFrame && output === 'cap-002.png') throw new Error('synthetic preparation IO failure')
       }
       if (c.cmd === 'ffmpeg' && vf.includes('palettegen')) {
         assert.ok(!(await readdir(c.cwd!)).some(n => n.startsWith('.drawtext-font-') || /-left\.txt$|-right\.txt$/.test(n)))
-        if (failPalette) return { code: 1, stdout: '', stderr: 'palette failed' }
       }
     },
   })
@@ -784,7 +784,7 @@ test('CJK caption font files survive concurrent preparation but not failure or r
     assert.ok(!(await readdir(sdir)).some(n => n.startsWith('.drawtext-font-')))
     assert.equal(used.size, 5)
     assert.ok(peak > 1, 'caption preparation overlapped')
-    failPalette = false
+    failFrame = false
     await t.store.finish({ fps: 1, keepFrames: true })
     assert.equal(used.size, 10)
     assert.ok(!(await readdir(sdir)).some(n => n.startsWith('.drawtext-font-')))

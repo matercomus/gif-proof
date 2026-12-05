@@ -34,7 +34,7 @@ orca-gif-proof finish
 - **Text** explains a result inside the frame. Use a short line, choose any of the four corners, and optionally anchor it to a selector or box. Install a Noto Sans CJK font for Chinese, Japanese or Korean text.
 - **Redact** replaces pixels with an opaque mosaic. Inspect each exported frame before sharing a proof containing sensitive data.
 
-On `start`, annotations apply to every automatic and explicit capture. On `snap`, they apply to that single captured step. For hand-paced steps, use `start --manual`. Automatic redaction must be set on `start`. Annotated proofs use still captures and support the usual cursor animation in automatic sessions. For browser selectors, keep each target visible and let layout settle before snapping. A failed selector capture discards the frame.
+On `start`, annotations apply to every automatic and explicit capture. On `snap`, they apply to that single captured step. For hand-paced steps, use `start --manual`. Automatic redaction must be set on `start`. Annotated proofs use still captures and support the usual cursor animation in automatic sessions. For browser selectors, keep each target visible and let layout settle before snapping. A failed selector capture discards the frame. For redaction inside a modal or a tiny field, use a box on a manual snap and recheck its position after each layout change.
 
 For a fixed area on a screenshot, replace `"selector":"#total"` with `"box":{"x":24,"y":80,"width":200,"height":46}`. Coordinates are pixels from the top left of the original capture, before GIF resizing. Selectors work in the browser tab. File and window captures take boxes.
 

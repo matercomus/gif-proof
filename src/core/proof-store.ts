@@ -1205,7 +1205,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         r0 = await prepare(frames[0], 0)
       }
       if (r0.code !== 0) throw failed(r0, 0)
-      const rest = await pool(frames.slice(1), 4, (f, i) => prepare(f, i + 1))
+      const rest = await pool(frames.slice(1), 4, async (f, i) => {
+        try {
+          return await prepare(f, i + 1)
+        } catch (err) {
+          // Let all concurrent preparers reach their cleanup before a failure can be retried.
+          return { code: 1, stdout: '', stderr: err instanceof Error ? err.message : String(err) }
+        }
+      })
       rest.forEach((r, i) => {
         if (r.code !== 0) throw failed(r, i + 1)
       })

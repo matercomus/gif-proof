@@ -39,13 +39,16 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
   let observer: MutationObserver | undefined
   let raf = 0
   let valid = true
+  let cleaned = false
   let guardRules: string[] = []
   const events = ['scroll', 'resize', 'focusin', 'focusout', 'input', 'change', 'pointerover', 'pointerout']
   function invalidate() {
     valid = false
-    marker?.remove()
+    cleanup()
   }
   function cleanup() {
+    if (cleaned) return
+    cleaned = true
     window.clearTimeout(timer)
     window.removeEventListener('pagehide', cleanup)
     observer?.disconnect()
@@ -67,6 +70,11 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
     if (page[leaseKey] === lease) delete page[leaseKey]
   }
   const lease = { expires, cleanup }
+  const supportsViewTransition = CSS.supports('selector(:active-view-transition)')
+  function hasTopLayer() {
+    return document.fullscreenElement || document.querySelector(':modal, :popover-open') ||
+      (supportsViewTransition && document.documentElement.matches(':active-view-transition'))
+  }
   function force(el: Element, property: string, value: string) {
     if (!(el instanceof HTMLElement || el instanceof SVGElement)) throw new Error('Unsupported selector redaction element')
     let properties = originals.get(el)
@@ -74,8 +82,9 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
       if (!el.hasAttribute('style')) initiallyNoStyle.add(el)
       originals.set(el, properties = new Map())
     }
-    if (!properties.has(property)) properties.set(property, [el.style.getPropertyValue(property), el.style.getPropertyPriority(property), value])
+    const original = properties.get(property) ?? [el.style.getPropertyValue(property), el.style.getPropertyPriority(property), value]
     el.style.setProperty(property, value, 'important')
+    properties.set(property, [original[0], original[1], el.style.getPropertyValue(property)])
   }
   function matches() {
     return plan.targets.map(({ selector }) => {
@@ -104,7 +113,7 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
     const groups = matches()
     const redactions = groups.flatMap((elements, i) => plan.targets[i].redact ? elements : [])
     if (redactions.length) {
-      if (document.fullscreenElement || document.querySelector(':modal, :popover-open')) throw new Error('Selector redaction cannot capture a top-layer page')
+      if (hasTopLayer()) throw new Error('Selector redaction cannot capture a top-layer page')
       for (const el of new Set(redactions)) {
         if (el === document.documentElement || getComputedStyle(el).display === 'contents') throw new Error('Unsupported selector redaction element')
         el.setAttribute(attribute, '')
@@ -119,14 +128,14 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
     const initial = geometry(groups)
     if (redactions.length) {
       // Fit a separated random-color grid within one redaction. Larger boxes get more,
-      // larger cells; a small target still needs at least an 8×8 CSS-pixel marker.
+      // larger cells; require at least eight cells (48 bits of independent nonce).
       for (const box of initial.boxes.filter((_, i) => plan.targets[i].redact)) {
         const width = Math.floor(box.x + box.width) - Math.ceil(box.x)
         const height = Math.floor(box.y + box.height) - Math.ceil(box.y)
         for (const cell of [8, 6, 4]) {
           const columns = Math.min(8, Math.floor(width / cell))
           const rows = Math.min(Math.floor(16 / Math.max(columns, 1)), Math.floor(height / cell))
-          if (columns * rows < 4 || columns < 1 || rows < 1) continue
+          if (columns * rows < 8 || columns < 1 || rows < 1) continue
           if (!initial.marker || columns * rows > initial.marker.columns * initial.marker.rows ||
               (columns * rows === initial.marker.columns * initial.marker.rows && cell > initial.marker.cell)) {
             initial.marker = { x: Math.ceil(box.x), y: Math.ceil(box.y), columns, rows, cell }
@@ -151,21 +160,26 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
       // Nested :has() and :scope can change meaning when embedded into the guard.
       // Refuse these for private selectors rather than relying on forgiving CSS parsing.
       if (plan.targets.some(t => t.redact && /:(has|scope)\s*(?:\(|\b)/i.test(t.selector))) throw new Error('Unsupported selector redaction guard')
-      guard.textContent = plan.targets.filter(t => t.redact).map(({ selector }) =>
+      const rules = plan.targets.filter(t => t.redact).map(({ selector }) =>
         `:root:has(:is(${selector}):not([${attribute}], #${plan.key}, #${plan.key} *, #${plan.key}-guard)) > #${plan.key}, :root:is(${selector}):not([${attribute}]) > #${plan.key} { display:none!important; }`
-      ).join('\n')
+      )
+      // A top-layer surface or a view-transition snapshot can bypass ordinary subtree
+      // painting. Hide the marker at paint time as well as checking during evaluation.
+      rules.push(`:root:has(:modal, :popover-open) > #${plan.key}, :root:has(:fullscreen) > #${plan.key}, :root:fullscreen > #${plan.key} { display:none!important; }`)
+      if (supportsViewTransition) rules.push(`:root:active-view-transition > #${plan.key} { display:none!important; }`)
+      guard.textContent = rules.join('\n')
       document.documentElement.append(guard)
-      if (!guard.sheet || guard.sheet.cssRules.length !== plan.targets.filter(t => t.redact).length) throw new Error('Cannot install selector redaction guard')
+      if (!guard.sheet || guard.sheet.cssRules.length !== rules.length) throw new Error('Cannot install selector redaction guard')
       guardRules = Array.from(guard.sheet.cssRules, rule => rule.cssText)
     }
     function verify() {
-      if (!valid || Date.now() >= expires) throw new Error('Page changed during annotation capture')
+      if (!valid || cleaned || Date.now() >= expires) throw new Error('Page changed during annotation capture')
       const current = matches()
       if (current.some((group, i) => group.length !== groups[i].length || group.some((el, j) => el !== groups[i][j]))) throw new Error('Annotation selector changed')
       if (redactions.some(el => {
         const style = getComputedStyle(el)
         return style.opacity !== '0' || style.display === 'contents'
-      }) || (redactions.length > 0 && (document.fullscreenElement || document.querySelector(':modal, :popover-open')))) throw new Error('Selector redaction no longer concealed')
+      }) || (redactions.length > 0 && hasTopLayer())) throw new Error('Selector redaction no longer concealed')
       const actual = geometry(current)
       if (JSON.stringify(actual) !== JSON.stringify({ width: initial.width, height: initial.height, boxes: initial.boxes })) throw new Error('Annotation geometry changed')
       if (guard && (!guard.isConnected || !guard.sheet || guard.sheet.disabled || JSON.stringify(Array.from(guard.sheet.cssRules, rule => rule.cssText)) !== JSON.stringify(guardRules))) throw new Error('Selector redaction guard changed')
@@ -182,7 +196,7 @@ function preparePage(plan: Plan): Snapshot | { busy: true } {
       try { verify() } catch { invalidate(); return }
       raf = requestAnimationFrame(monitor)
     }
-    if (redactions.length) raf = requestAnimationFrame(monitor)
+    if (plan.targets.length) raf = requestAnimationFrame(monitor)
     page[leaseKey] = lease
     window.addEventListener('pagehide', cleanup, { once: true })
     timer = window.setTimeout(cleanup, 90_000)
@@ -198,8 +212,15 @@ async function orca(env: CaptureEnv, args: string[]) {
   const response = await env.run(env.orcaBin, [...args, '--worktree', `path:${env.root}`, '--json'], { cwd: env.root, timeoutMs: 30_000 })
   let reply: { ok?: boolean; result?: Record<string, unknown> }
   try { reply = JSON.parse(response.stdout) } catch { throw new Error(`Invalid Orca ${args[0]} reply during annotation capture`) }
-  if (response.code !== 0 || !reply.ok || !reply.result) throw new Error(`Orca ${args[0]} failed during annotation capture`)
+  if (response.code !== 0 || !reply?.ok || !reply.result) throw new Error(`Orca ${args[0]} failed during annotation capture`)
   return reply.result
+}
+
+async function activePage(env: CaptureEnv): Promise<string> {
+  const result = await orca(env, ['tab', 'current'])
+  const page = (result.tab as { browserPageId?: unknown } | undefined)?.browserPageId
+  if (typeof page !== 'string' || !page) throw new Error('No active browser page for annotation capture')
+  return page
 }
 
 async function evaluate(env: CaptureEnv, page: string, expression: string) {
@@ -218,7 +239,7 @@ function scaledBox(box: Box, snapshot: Snapshot, size: { width: number; height: 
 async function verifyMarker(env: CaptureEnv, file: string, dir: string, plan: Plan, snapshot: Snapshot, size: { width: number; height: number }) {
   const marker = snapshot.marker
   if (!marker || ![marker.x, marker.y, marker.columns, marker.rows, marker.cell].every(Number.isInteger) ||
-      marker.columns < 1 || marker.rows < 1 || marker.columns * marker.rows < 4 ||
+      marker.columns < 1 || marker.rows < 1 || marker.columns * marker.rows < 8 ||
       marker.columns * marker.rows > plan.colors.length || ![4, 6, 8].includes(marker.cell)) throw new Error('Selector redaction marker missing')
   if (!snapshot.boxes.some((box, i) => plan.targets[i].redact && marker.x >= box.x && marker.y >= box.y &&
       marker.x + marker.columns * marker.cell <= box.x + box.width && marker.y + marker.rows * marker.cell <= box.y + box.height)) {
@@ -258,9 +279,7 @@ export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, ann
     const targets = annotations.flatMap(a => a.selector === undefined ? [] : [{ selector: a.selector, redact: a.kind === 'redact' }])
     const entropy = randomBytes(48)
     const plan: Plan = { key: `gifproof-${randomBytes(16).toString('hex')}`, colors: Array.from({ length: 16 }, (_, i) => Array.from(entropy.subarray(i * 3, i * 3 + 3), channel => 32 + (channel % 4) * 64)), targets }
-    const result = await orca(env, ['tab', 'current'])
-    const page = (result.tab as { browserPageId?: string } | undefined)?.browserPageId
-    if (!page) throw new Error('No active browser page for annotation capture')
+    const page = await activePage(env)
     const state = `window[${JSON.stringify(plan.key)}]`
     let snapshot: Snapshot
     let resolved: Annotation[]
@@ -270,7 +289,7 @@ export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, ann
       const deadline = Date.now() + 95_000
       while (true) {
         const candidate = await evaluate(env, page, `(${preparePage.toString()})(${JSON.stringify(plan)})`) as Snapshot | { busy: true }
-        if (!candidate || !('busy' in candidate)) {
+        if (!candidate || typeof candidate !== 'object' || !('busy' in candidate)) {
           snapshot = candidate
           break
         }
@@ -293,13 +312,14 @@ export async function captureAnnotatedBrowser(env: CaptureEnv, dest: string, ann
       const size = pngSize(await readFile(frame))
       if (!size || !size.width || !size.height) throw new Error('Invalid annotation screenshot')
       if (targets.some(t => t.redact)) await verifyMarker(env, frame, dir, plan, snapshot, size)
+      if (await activePage(env) !== page) throw new Error('Active browser tab changed during annotation capture')
       const after = await evaluate(env, page, `${state}?.verify()`)
       if (JSON.stringify(after) !== JSON.stringify(snapshot)) throw new Error('Page changed during annotation capture')
       let index = 0
       resolved = annotations.map(({ selector, ...annotation }) => selector === undefined ? annotation : { ...annotation, box: scaledBox(snapshot.boxes[index++], snapshot, size) })
     } finally {
       // Once the screenshot is verified, restore the page before potentially slow rendering.
-      await evaluate(env, page, `(${state}?.cleanup(), true)`)
+      if (await evaluate(env, page, `(${state}?.cleanup(), true)`) !== true) throw new Error('Could not restore browser annotation state')
     }
     await renderAnnotations(env, frame, resolved)
     await rename(frame, dest)

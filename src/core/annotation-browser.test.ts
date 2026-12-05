@@ -24,7 +24,7 @@ const success = (result: unknown): RunResult => ({ code: 0, stderr: '', stdout: 
 const failure = (): RunResult => ({ code: 1, stderr: '', stdout: JSON.stringify({ ok: false }) })
 const evalReply = (value: unknown): RunResult => success({ result: JSON.stringify(value) })
 
-async function fixture(options: { badMarker?: boolean; after?: 'changed' | 'gone'; missing?: boolean; busy?: boolean; noTab?: boolean } = {}) {
+async function fixture(options: { badMarker?: boolean; after?: 'changed' | 'gone'; missing?: boolean; busy?: boolean; noTab?: boolean; switched?: boolean } = {}) {
   const { root, cleanup } = await tempRoot()
   const dest = path.join(root, 'proof.png')
   const source = path.join(root, 'source.png')
@@ -34,12 +34,13 @@ async function fixture(options: { badMarker?: boolean; after?: 'changed' | 'gone
   let plan: Plan
   let snapshot: Snapshot
   let tries = 0
+  let tabReads = 0
   let x = 12.4
   const env: CaptureEnv = { root, orcaBin: 'orca', ffmpegBin: ffmpeg, pluginKey: 'test',
     run: async (cmd, args, opts) => {
       if (cmd === ffmpeg) return realRun(cmd, args, opts)
       calls.push(args[0])
-      if (args[0] === 'tab') return options.noTab ? failure() : success({ tab: { browserPageId: 'page1' } })
+      if (args[0] === 'tab') return options.noTab ? failure() : success({ tab: { browserPageId: options.switched && tabReads++ > 0 ? 'page2' : 'page1' } })
       assert.equal(args[args.indexOf('--page') + 1], 'page1', 'pin every action to the chosen tab')
       if (args[0] === 'eval') {
         const expression = args[args.indexOf('--expression') + 1]
@@ -118,6 +119,7 @@ for (const [name, options] of [
   ['wrong screenshot marker', { badMarker: true }],
   ['reflow after screenshot', { after: 'changed' }],
   ['navigation after screenshot', { after: 'gone' }],
+  ['active tab changed', { switched: true }],
   ['selector missing', { missing: true }],
   ['no browser tab', { noTab: true }],
 ] as const) {
@@ -127,8 +129,9 @@ for (const [name, options] of [
     await assert.rejects(captureAnnotatedBrowser(f.env, f.dest, [redaction]))
     assert.deepEqual(await readdir(f.root), [])
     assert.ok(!f.calls.includes('plugin'))
-    if (options.missing || options.noTab) assert.ok(!f.calls.includes('screenshot'))
-    if (!options.noTab) assert.equal(f.calls.at(-1), 'eval', 'cleanup is attempted')
+    if ('missing' in options || 'noTab' in options) assert.ok(!f.calls.includes('screenshot'))
+    else assert.ok(f.calls.includes('screenshot'))
+    if (!('noTab' in options)) assert.equal(f.calls.at(-1), 'eval', 'cleanup is attempted')
   })
 }
 
@@ -140,6 +143,9 @@ test('actual browser DOM concealment keeps a focused input hittable and restores
   await captureAnnotatedBrowser(f.env, f.dest, [redaction, { kind: 'redact', selector: '#input' }])
   const expression = f.expressions[0]
   const plan = f.plans[0]
+  await captureAnnotatedBrowser(f.env, f.dest, [{ kind: 'outline', selector: '#input' }])
+  const publicExpression = f.expressions[1]
+  const publicPlan = f.plans[1]
   const html = path.join(f.root, 'dom.html')
   await writeFile(html, `<!doctype html><style>input { width:150px;height:40px; } </style>
     <input id="input" class="private" style="opacity:.7!important;transition-property:color">
@@ -163,6 +169,11 @@ test('actual browser DOM concealment keeps a focused input hittable and restores
       assert(input.style.cssText===original,'original style restored');
       assert(document.activeElement===input,'focus restored');
       assert(!window.__orcaGifProofAnnotationLease,'lease released');
+      const publicSnapshot=(0,eval)(${JSON.stringify(publicExpression)});
+      const publicState=window[${JSON.stringify(publicPlan.key)}];
+      other.setAttribute('data-unrelated','updated');
+      assert(JSON.stringify(publicState.verify())===JSON.stringify(publicSnapshot),'public targeting ignores unrelated changes');
+      publicState.cleanup();
       document.getElementById('result').textContent='PASS DOM';
     } catch(error) { document.getElementById('result').textContent=error.message; }
     </script>`)
