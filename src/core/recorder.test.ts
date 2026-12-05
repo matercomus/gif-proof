@@ -370,45 +370,84 @@ test('loop: 5 failed captures in a row stop it and record why; a success resets 
 
 const okShot = (file: string) => ({ code: 0, stdout: JSON.stringify({ id: 'x', ok: true, result: { format: 'png', path: file } }), stderr: '' })
 
-/**
- * A store whose browser captures take `delays[n]` ms (call n, from 0) and return picture
- * `images[n]`, with a clock that moves 100 ms per reading, so each capture has its own `at`.
- */
-async function overlapSetup(images: Buffer[], delays: number[]) {
+function gate() {
+  let release!: () => void
+  const reached = new Promise<void>(resolve => { release = resolve })
+  return { reached, release }
+}
+
+/** A store whose captures can be released in a predetermined acquisition order. */
+async function overlapSetup(images: Buffer[], delays?: number[]) {
   const { root, cleanup } = await tempRoot()
   let n = 0
   let clock = T0
+  const entered = images.map(() => gate())
+  const release = images.map(() => gate())
   const f = fakeRun({
     page: () => null,
-    override: async (c) => {
+    override: async c => {
       if (c.cmd !== 'orca' || c.args[0] !== 'screenshot') return undefined
       const k = n++
-      const file = path.join(tmpdir(), `fake-shot-${process.pid}-${k}-${Math.random().toString(16).slice(2)}.png`)
+      const file = path.join(root, `shot-${k}.png`)
       await writeFile(file, images[k] ?? images[images.length - 1])
-      await new Promise((r) => setTimeout(r, delays[k] ?? 0))
+      entered[k]?.release()
+      if (delays) await new Promise(r => setTimeout(r, delays[k] ?? 0))
+      else await release[k].reached
       return okShot(file)
     },
   })
   const store = createProofStore({ root, run: f.run, now: () => (clock += 100), ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
-  return { store, cleanup, ...f }
+  return { store, root, entered, release, cleanup: async () => { release.forEach(g => g.release()); await cleanup() }, ...f }
 }
 
-test('overlap: a capture that returns late is still decided and stored in start order', async () => {
-  // Capture 0 starts first but returns last; 1 is the same picture as 0; 2 changed.
-  const t = await overlapSetup([shot(0), shot(0), shot(80)], [60, 5, 20])
+test('overlap: acquisition order retains a return transition even when the first request returns last', { timeout: 10_000 }, async () => {
+  const t = await overlapSetup([shot(0), shot(0), shot(80)])
   try {
-    await t.store.start()
-    const [a, b, c] = await Promise.all([
-      t.store.autoSnap({ source: 'browser' }),
-      t.store.autoSnap({ source: 'browser' }),
-      t.store.autoSnap({ source: 'browser' }),
-    ])
-    assert.equal(a.frame?.file, 'frame-001.png', 'the first started is the first frame')
-    assert.equal(b.frame, null, 'compared with capture 0, though it came back before it')
-    assert.equal(c.frame?.file, 'frame-002.png')
-    const s = await t.store.active()
-    assert.deepEqual(s!.frames.map((f) => f.file), ['frame-001.png', 'frame-002.png'])
-    assert.ok(s!.frames[0].at < s!.frames[1].at, 'at is when the capture started')
+    const session = await t.store.start()
+    const a = t.store.autoSnap({ source: 'browser' })
+    await t.entered[0].reached
+    const b = t.store.autoSnap({ source: 'browser' })
+    await t.entered[1].reached
+    const c = t.store.autoSnap({ source: 'browser' })
+    await t.entered[2].reached
+    t.release[1].release()
+    assert.equal((await b).frame?.file, 'frame-001.png')
+    t.release[2].release()
+    assert.equal((await c).frame?.file, 'frame-002.png')
+    t.release[0].release()
+    assert.equal((await a).frame?.file, 'frame-003.png', 'return to A is distinct from the first A')
+    const frames = (await t.store.active())!.frames
+    assert.deepEqual(frames.map(f => f.at), [T0 + 200, T0 + 300, T0 + 400])
+    const images = await Promise.all(frames.map(f => readFile(path.join(t.store.dir, session.id, f.file))))
+    assert.deepEqual(images, [shot(0), shot(80), shot(0)])
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('overlap three: unchanged pictures drop while earlier requests are still acquiring, without rewriting the timeline', { timeout: 10_000 }, async () => {
+  const t = await overlapSetup([shot(0), shot(0), shot(0)])
+  try {
+    const session = await t.store.start()
+    const a = t.store.autoSnap({ source: 'browser' })
+    await t.entered[0].reached
+    const b = t.store.autoSnap({ source: 'browser' })
+    await t.entered[1].reached
+    const c = t.store.autoSnap({ source: 'browser' })
+    await t.entered[2].reached
+    t.release[1].release()
+    assert.ok((await b).frame)
+    const meta = path.join(t.store.dir, session.id, 'session.json')
+    const inode = (await stat(meta)).ino
+    const pageCalls = t.calls.filter(call => call.cmd === 'orca' && call.args[0] === 'tab').length
+    t.release[2].release()
+    assert.equal((await c).frame, null, 'an unacquired pending request is not a prior picture')
+    t.release[0].release()
+    assert.equal((await a).frame, null)
+    assert.equal((await t.store.active())!.frames.length, 1)
+    assert.equal((await stat(meta)).ino, inode)
+    assert.equal(t.calls.filter(call => call.cmd === 'orca' && call.args[0] === 'tab').length, pageCalls)
+    assert.equal((await t.store.finish({ cursor: false })).durationMs, 2000, 'a static image keeps its nominal final hold')
   } finally {
     await t.cleanup()
   }

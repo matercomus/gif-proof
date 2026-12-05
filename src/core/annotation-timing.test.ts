@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFile, writeFile } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
 import type { Annotation } from './annotations.ts'
@@ -25,6 +27,7 @@ interface Shot {
   title: string
   beforeShot?: () => Promise<void>
   beforeRender?: () => Promise<void>
+  beforeSignature?: () => Promise<void>
   busy?: () => boolean
 }
 
@@ -60,6 +63,7 @@ async function rig() {
       run: async (cmd, args, opts) => {
         if (cmd === ffmpeg) {
           if (args.includes('rgba') && args.includes('rawvideo')) await shot.beforeRender?.()
+          if (args.includes('scale=96:54:flags=area,format=gray')) await shot.beforeSignature?.()
           return realRun(cmd, args, opts)
         }
         return fake(cmd, args, opts)
@@ -118,8 +122,7 @@ test('fixed boxes: a late annotated result cannot regress the newest signature o
   const page = JSON.parse(await readFile(path.join(latest.dir, session.id, 'page.json'), 'utf8'))
   assert.equal(page.title, 'A', 'late B did not overwrite metadata for later A')
   assert.equal((await repeated.autoSnap()).frame, null, 'late B did not replace newest signature')
-  const raw = JSON.parse(await readFile(path.join(latest.dir, session.id, 'session.json'), 'utf8'))
-  assert.equal(raw.pendingAnnotations, undefined)
+  assert.ok(!(await readdir(latest.dir)).some(name => name.startsWith('.capture-')))
 })
 
 test('selector lease: an older invocation may acquire later, and an older acquisition may finish rendering last', { skip: noFfmpeg, timeout: 10_000 }, async t => {
@@ -184,4 +187,117 @@ test('an overlapping but proven later acquisition does not defeat ordinary annot
   futureRelease.release()
   assert.equal((await futureResult).frame?.at, T0 + 300)
   assert.deepEqual((await first.active())!.frames.map(f => f.at), [T0 + 100, T0 + 300])
+})
+
+test('ordinary auto and per-step outlined snap share the acquisition clock even when the auto request starts first', { skip: noFfmpeg, timeout: 10_000 }, async t => {
+  const r = await rig()
+  t.after(r.cleanup)
+  const entered = gate(), release = gate()
+  t.after(release.release)
+  const automatic = r.storeFor({ at: 3000, tone: 40, title: 'Automatic', beforeShot: async () => { entered.release(); await release.reached } })
+  const explicit = r.storeFor({ at: 2000, tone: 200, title: 'Explicit' })
+  await automatic.start({ auto: true })
+  r.setClock(1000)
+  const waiting = automatic.autoSnap()
+  await entered.reached
+  r.setClock(1500)
+  const first = await explicit.snap({ label: 'Outlined action', annotations: [{ kind: 'outline', box }] })
+  release.release()
+  const second = await waiting
+  assert.deepEqual((await automatic.active())!.frames.map(f => [f.at, f.timing, f.file]), [
+    [T0 + 2000, 'acquisition', first.frame.file],
+    [T0 + 3000, 'acquisition', second.frame!.file],
+  ])
+  assert.equal((await automatic.finish({ cursor: false })).durationMs, 3000)
+})
+
+test('ordinary earlier acquisition pending in signature processing protects a later return transition across stores', { skip: noFfmpeg, timeout: 10_000 }, async t => {
+  const r = await rig()
+  t.after(r.cleanup)
+  const entered = gate(), release = gate()
+  t.after(release.release)
+  const first = r.storeFor({ at: 100, tone: 40, title: 'A' })
+  const middle = r.storeFor({ at: 200, tone: 200, title: 'B', beforeSignature: async () => { entered.release(); await release.reached } })
+  const latest = r.storeFor({ at: 300, tone: 40, title: 'A' })
+  const repeated = r.storeFor({ at: 600, tone: 40, title: 'A' })
+  await first.start({ auto: true })
+  await first.autoSnap()
+  const waiting = middle.autoSnap()
+  await entered.reached
+  const newest = await latest.autoSnap()
+  assert.ok(newest.frame, 'pending ordinary B may make the return to A meaningful')
+  release.release()
+  await waiting
+  assert.deepEqual((await latest.active())!.frames.map(f => f.at), [T0 + 100, T0 + 200, T0 + 300])
+  assert.equal((await repeated.autoSnap()).frame, null)
+})
+
+test('unannotated manual stills also use acquisition rather than request start', { timeout: 10_000 }, async t => {
+  const r = await rig()
+  t.after(r.cleanup)
+  const entered = gate(), release = gate()
+  t.after(release.release)
+  const waiting = r.storeFor({ at: 300, tone: 200, title: 'Later', beforeShot: async () => { entered.release(); await release.reached } })
+  const other = r.storeFor({ at: 200, tone: 40, title: 'Earlier' })
+  await waiting.start()
+  r.setClock(10)
+  const pending = waiting.snap({ label: 'Later' })
+  await entered.reached
+  const first = await other.snap({ label: 'Earlier' })
+  release.release()
+  const second = await pending
+  assert.deepEqual((await waiting.active())!.frames.map(f => [f.at, f.file]), [
+    [T0 + 200, first.frame.file], [T0 + 300, second.frame.file],
+  ])
+})
+
+test('another live process publishes pending ordinary acquisition metadata before dedup', { skip: noFfmpeg, timeout: 15_000 }, async t => {
+  const r = await rig()
+  t.after(r.cleanup)
+  const first = r.storeFor({ at: 100, tone: 40, title: 'A' })
+  const latest = r.storeFor({ at: 300, tone: 40, title: 'A' })
+  const repeated = r.storeFor({ at: 600, tone: 40, title: 'A' })
+  await first.start({ auto: true })
+  await first.autoSnap()
+  const pixels = Buffer.alloc(width * height * 4)
+  for (let i = 0; i < pixels.length; i += 4) pixels.set([200, 200, 200, 255], i)
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { writeFile } from 'node:fs/promises'
+    import path from 'node:path'
+    import { createProofStore, realRun } from ${JSON.stringify(new URL('./proof-store.ts', import.meta.url).href)}
+    const root = process.argv[1]
+    const wait = new Promise(resolve => process.once('message', resolve))
+    const store = createProofStore({
+      root, now: () => ${T0 + 200}, orcaBin: 'orca', ffmpegBin: ${JSON.stringify(ffmpeg)},
+      run: async (cmd, args, opts) => {
+        if (cmd === 'orca' && args[0] === 'screenshot') {
+          const file = path.join(root,'child-shot.png')
+          await writeFile(file, Buffer.from(${JSON.stringify(encodePng(width, height, pixels).toString('base64'))},'base64'))
+          return { code:0, stdout:JSON.stringify({ok:true,result:{path:file}}), stderr:'' }
+        }
+        if (cmd === 'orca' && args[0] === 'tab') return { code:0, stdout:JSON.stringify({ok:true,result:{tab:{url:'http://test/B',title:'B'}}}), stderr:'' }
+        if (args.includes('scale=96:54:flags=area,format=gray')) {
+          process.send('pending')
+          await wait
+        }
+        return realRun(cmd,args,opts)
+      }
+    })
+    await store.autoSnap({source:'browser'})
+    process.disconnect()
+  `, r.root], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  const exited = once(child, 'exit')
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    await exited
+  })
+  assert.equal(await Promise.race([
+    once(child, 'message').then(([message]) => message),
+    exited.then(() => 'exited early'),
+  ]), 'pending')
+  assert.ok((await latest.autoSnap()).frame, 'the pending B in another process protects the return to A')
+  child.send('release')
+  assert.deepEqual(await exited, [0, null])
+  assert.deepEqual((await latest.active())!.frames.map(f => f.at), [T0 + 100, T0 + 200, T0 + 300])
+  assert.equal((await repeated.autoSnap()).frame, null)
 })

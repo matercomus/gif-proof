@@ -54,6 +54,22 @@ test('eventGifTime: an event just before a capture finished lands just before th
   assert.equal(eventGifTime(9_000, ats, durations, starts), 1350)
 })
 
+test('acquisition clocks leave later clicks forward in time; a mixed legacy frame alone gets the lag correction', () => {
+  const ats = [0, 1000, 2000]
+  const durations = [1000, 1000, 2000]
+  const { starts, total } = frameStarts(durations)
+  assert.equal(eventGifTime(1200, ats, durations, starts, [true, true, true]), 1200)
+  assert.equal(eventGifTime(1200, ats, durations, starts, [true, false, true]), 990)
+  assert.equal(eventGifTime(2200, ats, durations, starts, [true, false, true]), 2200)
+  const plan = cursorPlan(
+    [ev('click', 200, 100, 1200), ev('click', 600, 400, 2200)],
+    t => eventGifTime(t, ats, durations, starts, [true, false, true]),
+    { width: 500, height: 400, total },
+  )
+  assert.deepEqual(plan.rings.map(r => r.at), [990, 2200])
+  assert.deepEqual(plan.glides.map(g => [g.from, g.to]), [[590, 990], [1800, 2200]])
+})
+
 const ev = (kind: PointerEvent['kind'], x: number, y: number, at: number): PointerEvent => ({ kind, x, y, at, viewport: { width: 1000, height: 800 } })
 
 test('cursor plan: rests at the centre, glides 400 ms to each target, a ring per click', () => {

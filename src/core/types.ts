@@ -34,6 +34,8 @@ export type Frame = {
   label: string | null
   /** Capture time, ms since epoch. */
   at: number
+  /** New stills use the acquisition-response clock; absent in legacy start-clock frames. */
+  timing?: 'acquisition'
   source: Exclude<CaptureSource, 'auto'>
   /** True when the recorder took the frame on its own; false for an explicit snap. */
   auto: boolean

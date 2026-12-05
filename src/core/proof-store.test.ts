@@ -74,7 +74,7 @@ test('snap numbers frames frame-001, frame-002 … and records them', async () =
     const r2 = await t.store.snap({ file: a })
     const r3 = await t.store.snap({ source: 'file', file: a, label: '  Third\nstep ' })
     assert.deepEqual([r1, r2, r3].map((r) => r.frame.file), ['frame-001.png', 'frame-002.png', 'frame-003.png'])
-    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, source: 'file', auto: false })
+    assert.deepEqual(r3.frame, { file: 'frame-003.png', label: 'Third step', at: T0, timing: 'acquisition', source: 'file', auto: false })
     assert.equal(r2.frame.label, null)
     const s = await t.store.active()
     assert.equal(s?.frames.length, 3)
@@ -873,4 +873,49 @@ test('integration: fixed-rate bilingual GIF captions contain actual distinct CJK
   assert.deepEqual(a.numberMask, b.numberMask, 'same visible step number')
   assert.ok(a.labelMask.some(Boolean) && b.labelMask.some(Boolean))
   assert.notDeepEqual(a.labelMask, b.labelMask, 'different CJK glyphs, not identical missing-glyph boxes')
+})
+
+test('finish preserves the lag mapping for a legacy frame but moves the cursor forward after acquisition-clock frames', async () => {
+  let clock = T0
+  let picture = 0
+  const scripts: string[] = []
+  const t = await setup({
+    browserImage: () => shot(picture),
+    page: () => null,
+    override: async c => {
+      if (c.cmd === 'ffmpeg' && c.args.includes('-/filter_complex')) {
+        scripts.push(await readFile(path.join(c.cwd!, c.args[c.args.indexOf('-/filter_complex') + 1]), 'utf8'))
+      }
+      return undefined
+    },
+  }, () => clock)
+  try {
+    const s = await t.store.start()
+    await t.store.autoSnap({ source: 'browser' })
+    clock += 2000
+    picture = 100
+    await t.store.autoSnap({ source: 'browser' })
+    clock += 2000
+    picture = 200
+    await t.store.autoSnap({ source: 'browser' })
+    const meta = path.join(t.store.dir, s.id, 'session.json')
+    const stored = JSON.parse(await readFile(meta, 'utf8'))
+    // Simulate a session resumed from origin/main: the middle frame predates the
+    // acquisition timestamp marker, while the final capture uses the new clock.
+    delete stored.frames[1].timing
+    stored.pointer = [
+      { kind: 'click', x: 100, y: 200, at: T0 + 2200, viewport: { width: 1280, height: 720 } },
+      { kind: 'click', x: 500, y: 300, at: T0 + 4200, viewport: { width: 1280, height: 720 } },
+    ]
+    await writeFile(meta, JSON.stringify(stored))
+    assert.deepEqual((await t.store.active())!.frames.map(f => f.timing), ['acquisition', undefined, 'acquisition'])
+    const proof = await t.store.finish()
+    assert.equal(proof.durationMs, 5000)
+    assert.equal(scripts.length, 2)
+    assert.match(scripts[0], /gte\(t,1\.4895\)/, 'old frame uses the start-clock correction')
+    assert.match(scripts[0], /gte\(t,3\.1995\)/, 'new frame does not move the later click backwards')
+    assert.match(scripts[0], /\[1:v\]overlay=x=/, 'moving cursor remains rendered')
+  } finally {
+    await t.cleanup()
+  }
 })
