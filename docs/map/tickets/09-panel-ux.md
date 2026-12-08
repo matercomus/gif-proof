@@ -1,14 +1,12 @@
 # Panel UX intent
 
-Type: grilling, resolved alone with ux-engine:ux-intent-discovery (owner asleep)
-
 ## Question
 
 Who is the GIF Proofs panel for, and what must it make easy and hard?
 
 ## Resolution
 
-Intent Brief (assumed, confirm before shipping):
+The gallery supports the following workflow.
 
 - User: the developer supervising agents in Orca. Expert, glances at the panel many times a day.
 - Primary action: watch the newest proof play, to judge whether the agent's change works.

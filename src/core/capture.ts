@@ -4,6 +4,7 @@
 import { copyFile, readFile, rename, rm } from 'node:fs/promises'
 import type { Run } from './types.ts'
 import { pngSize, stderrTail, toPngArgs } from './ffmpeg.ts'
+import { resolvePluginKey } from './plugin-identity.ts'
 
 export type CaptureOutcome = { ok: true } | { ok: false; reason: string; code?: string }
 
@@ -12,7 +13,7 @@ export type CaptureEnv = {
   root: string
   orcaBin: string
   ffmpegBin: string
-  pluginKey: string
+  pluginKey?: string
   /** Sample the clock at acquisition, before validation/copy/conversion work. */
   acquired?: () => void
 }
@@ -84,7 +85,7 @@ export async function captureBrowser(env: CaptureEnv, dest: string): Promise<Cap
 
 /** The whole Orca window, via `orca plugin shot <plugin> --window`. Needs the plugin running. */
 export async function captureWindow(env: CaptureEnv, dest: string): Promise<CaptureOutcome> {
-  const reply = await orcaCall(env, windowArgs(env.pluginKey, dest), 30_000)
+  const reply = await orcaCall(env, windowArgs(env.pluginKey ?? await resolvePluginKey(), dest), 30_000)
   if (!reply.ok) return reply
   env.acquired?.()
   const path = typeof reply.result.path === 'string' ? reply.result.path : dest

@@ -503,10 +503,11 @@ export function smoothPlan(o: {
 /** The ffconcat list for a plan (paths relative to the session folder). */
 export function smoothConcat(plan: SmoothPlan): string {
   const lines = ['ffconcat version 1.0']
-  for (const e of plan.entries) lines.push(`file '${e.file}'`, `duration ${((e.ticks * plan.tickMs) / 1000).toFixed(3)}`)
+  const rate = `option framerate ${1000 / plan.tickMs}`
+  for (const e of plan.entries) lines.push(`file '${e.file}'`, rate, `duration ${((e.ticks * plan.tickMs) / 1000).toFixed(3)}`)
   // The concat demuxer drops the last entry's duration; repeat the final picture.
   const last = plan.entries[plan.entries.length - 1]
-  if (last) lines.push(`file '${last.file}'`)
+  if (last) lines.push(`file '${last.file}'`, rate)
   return lines.join('\n') + '\n'
 }
 
@@ -517,6 +518,7 @@ export function smoothConcat(plan: SmoothPlan): string {
  */
 export function smoothFilter(o: {
   fps: number
+  frameCount: number
   width: number
   height: number
   captions: { file: string; from: number; to: number; fontOption?: string }[] | null
@@ -525,7 +527,14 @@ export function smoothFilter(o: {
   textColor: string
   boxes?: string[]
 }): string {
-  const parts = [`fps=${o.fps}`, `scale=${o.width}:${o.height}:flags=lanczos`, 'setsar=1', ...(o.boxes ?? [])]
+  // Image timestamps use the plan's tick rate. Clone at EOF before trimming so even a
+  // single final still lasts for every planned tick, without adding a sentinel frame.
+  // Privacy boxes are in source pixels and must cover those pixels before scaling.
+  const parts = [
+    ...(o.boxes ?? []), `fps=${o.fps}:start_time=0`,
+    'tpad=stop_mode=clone:stop=-1', `trim=end_frame=${o.frameCount}`,
+    `scale=${o.width}:${o.height}:flags=lanczos`, 'setsar=1',
+  ]
   if (o.captions) {
     const { fontSize, bar, pad } = o.layout
     parts.push(`pad=iw:ih+${bar}:0:0:color=${o.barColor}`)
@@ -557,6 +566,7 @@ export function smoothGifArgs(o: { list: string; script: string; output: string 
     '-hide_banner', '-loglevel', 'error', '-y',
     '-f', 'concat', '-safe', '0', '-i', o.list,
     '-/filter_complex', o.script, '-map', '[v]',
+    '-fps_mode', 'passthrough', '-final_delay', String(Math.round(100 / SMOOTH_FPS)),
     '-loop', '0', '-f', 'gif', o.output,
   ]
 }

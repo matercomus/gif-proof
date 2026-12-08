@@ -178,13 +178,22 @@ export function realGifArgs(o: RealInput & { palette: string; output: string; fi
   ]
 }
 
+/** Release floor for file-backed filter graph options used by every timed export. */
+export function ffmpegProblem(code: number, output: string): string | null {
+  if (code !== 0) return code === 127 ? 'ffmpeg was not found' : 'ffmpeg could not run'
+  const major = /^ffmpeg version (?:n)?(\d+)\./m.exec(output)?.[1]
+  // Development builds can have a git hash instead of a release number.
+  if (major && Number(major) < 7) return `FFmpeg 7.0 or newer is required (found ${/^ffmpeg version (\S+)/m.exec(output)?.[1]})`
+  return null
+}
+
 /** Install commands for this platform, one per line, ready to paste into a terminal. */
 export function installHint(platform: string = process.platform): string {
-  if (platform === 'darwin') return ['brew install ffmpeg', 'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg   # only for a build outside PATH'].join('\n')
-  if (platform === 'win32') return ['winget install ffmpeg', 'set ORCA_GIF_PROOF_FFMPEG=C:\\path\\to\\ffmpeg.exe   # only for a build outside PATH'].join('\n')
+  if (platform === 'darwin') return ['brew install ffmpeg-full', 'export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"'].join('\n')
+  if (platform === 'win32') return ['winget install --id Gyan.FFmpeg --exact', '# PowerShell, only for a build outside PATH:', "$env:ORCA_GIF_PROOF_FFMPEG = 'C:\\path\\to\\ffmpeg.exe'"].join('\n')
   return [
     'sudo dnf install ffmpeg   # Fedora',
-    'sudo apt install ffmpeg   # Debian, Ubuntu',
+    'sudo apt install ffmpeg   # Debian 13 or another release with FFmpeg 7+',
     'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg   # only for a build outside PATH',
   ].join('\n')
 }

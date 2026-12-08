@@ -21,8 +21,12 @@ function hasErrorCode(error: unknown, code: string): boolean {
 }
 
 function setCliPath(markdown: string, cliPath: string): string {
-  const instruction = 'Run the CLI as `' + cliPath
-    + '`; the examples below shorten it to `orca-gif-proof`.'
+  // Node also works on Windows, where an extensionless shebang is not executable.
+  const quoted = process.platform === 'win32'
+    ? "'" + cliPath.replaceAll("'", "''") + "'"
+    : "'" + cliPath.replaceAll("'", "'\\''") + "'"
+  const instruction = 'Run the CLI as `node ' + quoted
+    + '`; the examples below shorten it to `gif-proof`.'
   const marker = /^<!-- cli-path -->[^\r\n]*/m
   if (marker.test(markdown)) {
     return markdown.replace(marker, () => instruction)
@@ -53,7 +57,7 @@ export async function installSkill(opts: InstallSkillOptions): Promise<{ written
     throw new Error(`GIF proof skill source is missing SKILL.md: ${skillFile}`)
   }
   const markdown = await readFile(skillFile, 'utf8')
-  const installedMarkdown = setCliPath(markdown, resolve(opts.pluginDir, 'bin', 'orca-gif-proof'))
+  const installedMarkdown = setCliPath(markdown, resolve(opts.pluginDir, 'bin', 'gif-proof'))
 
   const written: string[] = []
   for (const target of skillTargets(opts)) {

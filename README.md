@@ -1,121 +1,88 @@
-# orca-agent-gif-proof
+# GIF Proof
 
-> **Work in progress.** This is an early build, changing daily. Commands, file layout and the
-> panel can change without notice, and parts listed under "In progress" do not work yet. It is
-> not published to any plugin registry. Use it to try the idea, not to depend on it.
+A standalone CLI any coding agent can use to record a smooth, captioned GIF proof of its work.
 
-An Orca plugin that lets coding agents record a short GIF of their
-work, so you can watch what they did instead of re-running it. The agent runs `start --url`,
-drives the page with `act`, and runs `finish`; a headless Chrome is streamed at up to 30
-frames a second in between, so the GIF shows the cursor gliding, clicks, typing and scrolling. The
-**GIF Proofs** panel in Orca's sidebar shows the results for the focused worktree.
+![Following a link on Python.org with a gliding cursor and numbered annotations](docs/examples/hero.gif)
 
-## Status
+[![CI](https://github.com/matercomus/gif-proof/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/matercomus/gif-proof/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-| Part | State |
-|---|---|
-| CLI: `start`, `act`, `snap`, `finish`, `status`, `list`, `remove`, `cancel`, `doctor` | Works, tested |
-| Smooth recording (the default): headless Chrome screencast, eased cursor, click ripples, smooth scroll, 20 fps GIF | Works, tested |
-| Stills mode `start --steps`: a frame is kept when Orca's tab or window changes | Works, tested |
-| Video feel: real timing, a drawn cursor that glides, click rings, captions | Works, tested |
-| GIF Proofs panel: gallery, Record, Add frame, Stop & export, Copy Markdown, Open, Delete | Works, tested |
-| Agent skill `skills/gif-proof` and its installer | Works |
-| `start --video`: real 30 fps screen recording for motion | Early: GNOME on Wayland only, see below |
-| Windows and macOS | Untested; built and run on Linux only |
+## Install for Claude Code or Codex
 
-A smooth recording made by the plugin itself, of a sign-in and a plan pick on a test page
-(26 s, 20 fps, 2.1 MB):
-
-![GIF proof: smooth sign-in and plan pick on a test page](docs/proofs/gif-smooth-sample.gif)
-
-## Requirements
-
-- Orca 1.4.248 or newer
-- `ffmpeg` on `PATH`, with the `drawtext`, `palettegen` and `paletteuse` filters
-- Node 22.18 or newer for the CLI
-- Google Chrome or Chromium for smooth recording (`ORCA_GIF_PROOF_CHROME` picks a binary);
-  without it, use `start --steps`
-- For `start --video` only: GNOME on Wayland, with `gjs` and GStreamer's `pipewiresrc` and
-  `openh264enc`
-
-## Try it
+Install **Git, Node.js LTS 22.18 or newer, Chrome or Chromium, and FFmpeg 7 or newer**. Install from the GitHub checkout. There is no JavaScript dependency installation or build step. [Installation by OS](#installation-and-support)
 
 ```sh
-git clone https://github.com/matercomus/orca-agent-gif-proof
-cd orca-agent-gif-proof
-orca plugin dev load .
+git clone https://github.com/matercomus/gif-proof.git
+cd gif-proof
+node bin/gif-proof install-skill --scope user
 ```
 
-Orca asks you to approve the plugin first. It runs as a trusted worker (a Node process with
-your user's access) and asks for `workspace:read`, `workspace:write` and `agent:read`.
+This installs the recording skill into your personal Claude Code and Codex skill folders. It points back to the CLI in this checkout, so keep the clone in place. To install for just one project, run the clone’s CLI **from that project** with `install-skill --scope worktree`.
 
-Then, in any worktree open in Orca:
+- **Claude Code.** In your app’s project, type `/gif-proof` and describe the interaction you want recorded.
+- **Codex.** Ask, “Use $gif-proof to record opening the settings panel. Export the walkthrough to docs/proofs/settings.gif.”
+- **Cursor, Gemini CLI and other agents.** Give the agent the path to `bin/gif-proof` in your clone. Ask it to run the CLI with Node from your project directory, record the interaction and return the GIF path. The same commands work directly in a terminal.
+
+[Agent plugin installation and development](docs/agent-plugins.md) · [Claude Code skills](https://code.claude.com/docs/en/skills) · [Codex skills](https://developers.openai.com/codex/skills)
+
+## Record your first GIF
+
+From the clone, try this offline walkthrough of the included field guide. A terminal is all you need once the recording dependencies are installed.
 
 ```sh
-bin/orca-gif-proof doctor     # checks ffmpeg, Chrome and Orca
-bin/orca-gif-proof start --url http://localhost:3000/sign-in   # opens and records the page
-bin/orca-gif-proof act fill "#email" "demo@example.com"
-bin/orca-gif-proof act click "button[type=submit]"
-bin/orca-gif-proof snap --label "Signed in: dashboard loaded"   # holds this state 1.6 s
-bin/orca-gif-proof finish     # prints the GIF path and a Markdown embed line
+node bin/gif-proof doctor
+node bin/gif-proof start --url "$(node -p "require('node:url').pathToFileURL('docs/try.html').href")"
+node bin/gif-proof act click summary
+node bin/gif-proof snap --label "Opened the field note"
+node bin/gif-proof finish --out ./first-proof.gif
 ```
 
-Proofs are stored in `.orca/gif-proofs/` inside the worktree and are ignored by git.
-`finish --out docs/proofs/<name>.gif` also copies the GIF to a path you can commit, which is
-what a pull request needs: GitHub only shows an image that is committed or uploaded.
+Open `first-proof.gif` in your browser. You should see the cursor glide to the question, a click ripple, then the answer held on screen with its caption. To record your own app, replace the file URL with its address and `summary` with a CSS selector. Run the CLI from the project where you want the GIF to live.
 
-`start --steps` keeps the earlier stills recorder, for proofs of Orca's own tab, its window
-or a terminal: drive the tab with `orca goto` / `click` / `fill` between `start` and `finish`.
+## What you can show
 
-## Annotated proofs
+- **Motion.** Guide the cursor, click a control, type into a field, or scroll to the next section. The recording keeps the action and trims the idle time between commands.
+- **Annotations.** Highlight a phrase, spotlight an element, outline a control with a rectangle, add numbered steps, or place text in a corner. Attach annotations to a single `snap` or to the whole session at `start`.
+- **Redaction.** Cover an element with an opaque mosaic. Set masks at `start` to cover the recording from its first frame. Watch the export before sharing, including during scrolling and navigation.
+- **Sharing.** Export a looping GIF and copy the Markdown that `finish` prints. Commit the exported file alongside the Markdown or upload it to your PR.
 
-Use `--annotations` on `snap` to mark a step or on `start` to mark every capture. A selector tracks an element as the layout changes. A box targets original screenshot pixels (the 1280x800 viewport in smooth mode). In smooth mode a start redaction with a selector hides the element in the page itself, so its pixels are never captured.
+[Watch the examples and see how they were recorded](docs/examples/README.md) · [Annotation syntax and examples](skills/gif-proof/SKILL.md)
+
+## Installation and support
+
+Start with [Git](https://git-scm.com/downloads) and a [current Node.js LTS](https://nodejs.org/en/download). The encoder needs `ffmpeg` and `ffprobe` on your PATH, with `drawtext`, `palettegen` and `paletteuse` for captioned output. The smooth recorder uses its own temporary Chrome profile.
+
+| Platform | Install the recorder dependencies | Support |
+| --- | --- | --- |
+| Linux | On Debian 13, run `sudo apt install ffmpeg chromium`. On other distributions, check `ffmpeg -version` for 7.0+ and install Chrome or Chromium. [Linux builds](https://ffmpeg.org/download.html#build-linux) | Smooth recording verified on Linux. |
+| macOS | Install Chrome in Applications. Run `brew install ffmpeg-full`, then `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` in the recording shell. [Homebrew formula](https://formulae.brew.sh/formula/ffmpeg-full) | Native recording unverified. |
+| Windows | Install [Chrome](https://www.google.com/chrome/) and extract a [Windows FFmpeg build](https://ffmpeg.org/download.html#build-windows). Add its `bin` folder to PATH. Use PowerShell and the `node bin/gif-proof` invocation above. | Native recording unverified. |
+
+Run `node bin/gif-proof doctor` to check tool discovery. Set `ORCA_GIF_PROOF_CHROME` or `ORCA_GIF_PROOF_FFMPEG` to an executable path for a nonstandard installation. The CLI defaults to the current Git project. Existing users can keep invoking `orca-gif-proof`.
+
+## How it works
+
+`start --url` opens headless Chrome with a temporary profile. Each `act` sends browser input and records the cursor, page and transitions. A labelled `snap` holds a key state for 1.6 seconds. At `finish`, FFmpeg encodes the action and holds into a 20 fps GIF, 960 pixels wide by default.
+
+New projects keep recordings in `.gif-proofs/`. Existing projects can continue using `.orca/gif-proofs/` in place. Pass a path such as `--out ./walkthrough.gif` to create a shareable copy. [Storage selection](docs/map/tickets/06-storage-layout.md)
+
+## Optional Orca panel
+
+The **GIF Proofs** panel browses recordings for the focused worktree. In an Orca IDE terminal (Orca 1.4.248+), install it from Git today:
 
 ```sh
-bin/orca-gif-proof start --annotations '{"kind":"redact","selector":"#account-details"}'
-bin/orca-gif-proof snap --annotations '{"kind":"highlight","selector":"#total"}'
-bin/orca-gif-proof finish
+orca plugin install matercomus/gif-proof
 ```
 
-The [GIF proof skill](skills/gif-proof/SKILL.md#annotate-a-step) covers marker and spotlight highlights, outlines, badges, text and redaction.
+After the first tagged release appears in the community shop, use `orca plugin install matercomus.agent-gif-proof --catalog community`. Review the access Orca lists before using its approval command. The panel runs as a trusted worker and requests workspace read/write and agent read access. Open **GIF Proofs** in the sidebar. [Shop and development installation](docs/shop.md)
 
-![Marker, spotlight, outline, numbered steps and captions](docs/proofs/gif-annotations-guide.gif)
+Orca also provides `--worktree` selectors and capture of its own tab or window. Use `start --steps --source browser` to capture changed stills from the tab. On GNOME Wayland, `start --steps --video` uses the focused window or a screen fallback and can export an MP4 alongside the GIF. Ordinary browser walkthroughs use the standalone recorder.
 
-![Redaction throughout a recording](docs/proofs/gif-annotations-redaction.gif)
+## Roadmap and contributing
 
-## Video proofs
+- **Agent plugins.** Test the tagged release from Git and prepare public Claude Code and Codex directory listings. Both agents can already load the bundled skill from a local checkout.
+- **npm distribution.** Build and test a JavaScript release artifact before publishing `gif-proof`. The current source distribution uses Node’s TypeScript support outside `node_modules`.
+- **Platform support.** Verify smooth recording on macOS and Windows, then add native desktop video backends.
 
-`start --steps --video` also records the Orca window as real video, for claims about motion (an
-animation, a transition, a hover effect). `finish` then makes an MP4 beside the GIF, and the
-panel plays it. Limits today:
+A first contribution can be as small as running the walkthrough on your OS and reporting what happened. Example recordings and fixes for unclear diagnostics are welcome too. [Good first issues and contributor guide](CONTRIBUTING.md#good-first-issues)
 
-- GNOME on Wayland only. `doctor` says whether it is available on your machine.
-- It records what is on screen, so the tab must be visible and the screen unlocked. When it
-  cannot record, `start` says why and the proof is built from still frames.
-
-## The agent skill
-
-Orca has no way for a plugin to add a skill to agents yet, so an installer copies it:
-
-```sh
-bin/orca-gif-proof install-skill --scope worktree   # this worktree only
-bin/orca-gif-proof install-skill --scope user       # every project, in your home folder
-```
-
-It writes `gif-proof/SKILL.md` under `.claude/skills/` and `.agents/skills/`.
-
-## Tests
-
-```sh
-orca plugin test .
-orca plugin check .
-```
-
-## How it was designed
-
-`docs/map/` holds the decisions and why they were taken, including where Orca's real plugin
-API differs from the original plan (`docs/map/GAPS.md`).
-
-## License
-
-[MIT](LICENSE)
+[MIT license](LICENSE)

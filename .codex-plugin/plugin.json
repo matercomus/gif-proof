@@ -1,0 +1,16 @@
+{
+  "name": "gif-proof",
+  "version": "0.1.0",
+  "description": "Record captioned GIF walkthroughs of browser workflows with the standalone gif-proof CLI.",
+  "author": { "name": "matercomus", "url": "https://github.com/matercomus" },
+  "homepage": "https://github.com/matercomus/gif-proof#readme",
+  "repository": "https://github.com/matercomus/gif-proof",
+  "license": "MIT",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "GIF Proof",
+    "shortDescription": "Record captioned browser GIF walkthroughs",
+    "category": "Developer Tools",
+    "defaultPrompt": ["Use GIF Proof to record a short walkthrough of this browser workflow."]
+  }
+}

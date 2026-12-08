@@ -1,0 +1,12 @@
+{
+  "name": "gif-proof-plugins",
+  "interface": { "displayName": "GIF Proof Plugins" },
+  "plugins": [
+    {
+      "name": "gif-proof",
+      "source": { "source": "local", "path": "./" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

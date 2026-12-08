@@ -5,11 +5,34 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, ProofError, proofMarkdown, realRun, resolveRoot } from './proof-store.ts'
-import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, paletteArgs, pngSize, prepareArgs } from './ffmpeg.ts'
+import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, paletteArgs, pngSize, prepareArgs, ffmpegProblem } from './ffmpeg.ts'
 import type { Proof, ProofStoreOptions } from './types.ts'
 import { fakeRun, pngBytes, shot, tempRoot, type FakeOptions } from './test-helpers.ts'
 
 const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
+
+test('FFmpeg dependency check rejects older releases and accepts modern or development builds', () => {
+  assert.match(ffmpegProblem(0, 'ffmpeg version 6.1.1 Copyright')!, /7.0 or newer/)
+  assert.match(ffmpegProblem(0, 'ffmpeg version n5.1.6 Copyright')!, /7.0 or newer/)
+  assert.equal(ffmpegProblem(0, 'ffmpeg version 7.0 Copyright'), null)
+  assert.equal(ffmpegProblem(0, 'ffmpeg version N-123456-gabcdef Copyright'), null)
+  assert.match(ffmpegProblem(127, '')!, /not found/)
+  assert.match(ffmpegProblem(1, '')!, /could not run/)
+})
+
+test('old FFmpeg is reported by doctor and preserves the session when export is refused', async (t) => {
+  const f = await setup({ override: c => c.cmd === 'ffmpeg' && c.args[0] === '-version'
+    ? { code: 0, stdout: 'ffmpeg version 6.1.1 Copyright', stderr: '' } : undefined })
+  t.after(f.cleanup)
+  const pf = await f.store.preflight()
+  assert.equal(pf.ffmpeg.ok, false)
+  assert.equal(pf.ffmpeg.version, '6.1.1')
+  assert.match(pf.ffmpeg.hint!, /7.0 or newer/)
+  const s = await f.store.start()
+  await f.store.snap({ file: await f.png('input.png') })
+  await assert.rejects(f.store.finish(), { code: 'ffmpeg_missing', message: /7.0 or newer/ })
+  assert.equal((await f.store.active())?.id, s.id)
+})
 
 async function setup(fake: FakeOptions = {}, now = () => T0, extra: Partial<ProofStoreOptions> = {}) {
   const { root, cleanup } = await tempRoot()
@@ -37,7 +60,7 @@ test('start creates the session folder, active.json and a self-ignoring folder',
   const t = await setup({ branch: 'feature/x' })
   try {
     const s = await t.store.start()
-    assert.equal(t.store.dir, path.join(t.root, '.orca', 'gif-proofs'))
+    assert.equal(t.store.dir, path.join(t.root, '.gif-proofs'))
     assert.equal(s.branch, 'feature/x')
     assert.equal(s.worktree, t.root)
     assert.deepEqual(s.frames, [])
@@ -285,7 +308,7 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
     const expected: Proof = {
       id: 'proof-20261204-090507',
       path: path.join(t.store.dir, 'proof-20261204-090507.gif'),
-      embedPath: '.orca/gif-proofs/proof-20261204-090507.gif',
+      embedPath: '.gif-proofs/proof-20261204-090507.gif',
       createdAt: T0,
       worktree: t.root,
       worktreeName: path.basename(t.root),
@@ -301,7 +324,7 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
       video: null,
     }
     assert.deepEqual(proof, expected)
-    assert.equal(proofMarkdown(proof), '![GIF proof: One](.orca/gif-proofs/proof-20261204-090507.gif)')
+    assert.equal(proofMarkdown(proof), '![GIF proof: One](.gif-proofs/proof-20261204-090507.gif)')
     assert.ok(!existsSync(sdir), 'frames deleted')
     assert.ok(!existsSync(path.join(t.store.dir, 'active.json')))
     assert.equal(await t.store.active(), null)
@@ -473,7 +496,7 @@ test('finish: out names the GIF; a folder part also copies it and embedPath poin
     const p1 = await t.store.finish({ out: 'login-flow' })
     assert.equal(p1.id, 'login-flow')
     assert.equal(p1.path, path.join(t.store.dir, 'login-flow.gif'))
-    assert.equal(p1.embedPath, '.orca/gif-proofs/login-flow.gif')
+    assert.equal(p1.embedPath, '.gif-proofs/login-flow.gif')
 
     await t.store.start()
     await t.store.snap({ file: await t.png('a.png') })
@@ -599,8 +622,8 @@ test('install hints per platform: one command per line', () => {
     'sudo apt install ffmpeg',
     'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg',
   ])
-  assert.equal(installHint('darwin').split('\n')[0], 'brew install ffmpeg')
-  assert.equal(installHint('win32').split('\n')[0], 'winget install ffmpeg')
+  assert.equal(installHint('darwin').split('\n')[0], 'brew install ffmpeg-full')
+  assert.equal(installHint('win32').split('\n')[0], 'winget install --id Gyan.FFmpeg --exact')
 })
 
 test('ffmpeg builders: hold the last frame, palette pass shape', () => {

@@ -1,6 +1,7 @@
 // Pure panel logic: formatting and state -> view model. No DOM, no Orca; unit-tested in Node.
 import type { Proof, Session } from '../core/types.ts'
 import type { PanelState, ProofCard } from '../protocol.ts'
+import { isInternalProofPath } from '../core/proof-paths.ts'
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '—'
@@ -373,7 +374,7 @@ export function cardOf(proof: ProofCard, now: number, locale?: string, wsBranch?
     dims,
     nums: [frames, duration, size, dims].filter(Boolean).join(' · '),
     markdown: markdownFor(proof),
-    copy: proof.embedPath && !proof.embedPath.startsWith('.orca/gif-proofs/') ? proof.embedPath : null,
+    copy: proof.embedPath && !isInternalProofPath(proof.embedPath) ? proof.embedPath : null,
     aspect: w / h,
     cacheKey: `${proof.id}:${proof.createdAt}:${proof.bytes}`
   }

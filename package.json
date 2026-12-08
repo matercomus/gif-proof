@@ -1,0 +1,19 @@
+{
+  "name": "gif-proof",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Record browser walkthroughs as captioned GIFs, with smooth cursor motion, annotations and mosaic redaction.",
+  "type": "module",
+  "license": "MIT",
+  "repository": "github:matercomus/gif-proof",
+  "bin": {
+    "gif-proof": "bin/gif-proof",
+    "orca-gif-proof": "bin/gif-proof"
+  },
+  "engines": {
+    "node": ">=22.18.0 <23 || >=23.6.0"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 src/cli.test.ts \"src/core/*.test.ts\" \"src/panel/*.test.ts\""
+  }
+}

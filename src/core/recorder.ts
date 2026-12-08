@@ -1,4 +1,4 @@
-// The recorder loop: what `orca-gif-proof record` runs in its detached process. It starts a
+// The recorder loop: what `gif-proof record` runs in its detached process. It starts a
 // capture (`autoSnap`) every `intervalMs`, measured from the start of each tick, with at most
 // `overlap` captures in flight; the store decides keep-or-drop in acquisition response order.
 // Beside it, about twice a second, it drains the page's pointer events (browser captures

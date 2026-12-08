@@ -6,6 +6,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wat
 import { open, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions } from './core/types.ts'
+import { resolvePluginKey } from './core/plugin-identity.ts'
+import { resolveProofDir } from './core/storage.ts'
+import { DEFAULT_PROOF_DIR, LEGACY_PROOF_DIR } from './core/proof-paths.ts'
 import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
 
 /** What src/core/proof-store.ts exports, as far as the worker uses it. */
@@ -17,7 +20,7 @@ export type StoreModule = {
 export type Watch = (
   path: string,
   opts: { recursive: boolean },
-  onChange: () => void
+  onChange: (eventType?: string, filename?: string | Buffer | null) => void
 ) => { close(): void }
 
 export type WorkerDeps = {
@@ -153,9 +156,9 @@ export function createWorker(deps: WorkerDeps) {
     }
   }
   let changedAt = now()
-  let watcher: { close(): void } | null = null
+  const watchers = new Map<string, { recursive: boolean; identity: string; close(): void }>()
   let watchedRoot: string | null = null
-  let watchedPath: string | null = null
+  let watchedStoreDir: string | null = null
   let postTimer: ReturnType<typeof setTimeout> | null = null
   let pendingReason = ''
   type Press = { claimedBy: string | null; claims: number; resolve: (r: { ok: boolean; detail: string }) => void }
@@ -221,7 +224,7 @@ export function createWorker(deps: WorkerDeps) {
   }
 
   function storeKey(root: string): string {
-    return `${root}\u0000${debug.ffmpegBin ?? ''}`
+    return `${resolveProofDir(root)}\u0000${debug.ffmpegBin ?? ''}`
   }
 
   function storeFor(root: string): Promise<ProofStore> {
@@ -346,36 +349,63 @@ export function createWorker(deps: WorkerDeps) {
   }
 
   function disarm(): void {
-    watcher?.close()
-    watcher = null
-    watchedPath = null
+    for (const watcher of watchers.values()) watcher.close()
+    watchers.clear()
+    watchedStoreDir = null
   }
 
-  /** Watches `<root>/.orca/gif-proofs/`, or the nearest existing parent until it appears. */
-  function arm(root: string | null): void {
-    if (!watch) return
+  /** Watch both stores for precedence changes, and their parents for directory replacement. */
+  function arm(root: string | null): boolean {
+    if (!watch) return false
     if (root !== watchedRoot) {
       disarm()
       watchedRoot = root
     }
-    if (!root) return
-    const dir = join(root, '.orca', 'gif-proofs')
-    const path = [dir, join(root, '.orca'), root].find((p) => existsSync(p)) ?? null
-    if (!path || path === watchedPath) return
-    disarm()
-    watchedPath = path
-    try {
-      watcher = watch(path, { recursive: path === dir }, () => {
-        if (path === dir) notify('files')
-        else if (existsSync(dir)) {
-          arm(root)
-          notify('files')
-        } else if (watchedPath !== join(root, '.orca') && existsSync(join(root, '.orca'))) arm(root)
-      })
-    } catch (err) {
-      watchedPath = null
-      orca?.log(`watch ${path} failed: ${messageOf(err)}`)
+    if (!root) return false
+    const dir = resolveProofDir(root)
+    let changed = watchedStoreDir !== dir
+    watchedStoreDir = dir
+    const neutral = join(root, DEFAULT_PROOF_DIR)
+    const legacy = join(root, LEGACY_PROOF_DIR)
+    const legacyParent = dirname(legacy)
+    const paths = new Map<string, { recursive: boolean; identity: string }>()
+    for (const path of [root, legacyParent, neutral, legacy]) {
+      try {
+        const info = statSync(path, { bigint: true })
+        if (info.isDirectory()) paths.set(path, { recursive: path === neutral || path === legacy, identity: `${info.dev}:${info.ino}` })
+      } catch {}
     }
+    for (const [path, watcher] of watchers) {
+      const current = paths.get(path)
+      if (!current || watcher.recursive !== current.recursive || watcher.identity !== current.identity) {
+        watcher.close()
+        watchers.delete(path)
+        changed = true
+      }
+    }
+    for (const [path, current] of paths) {
+      if (watchers.has(path)) continue
+      try {
+        const watcher = watch(path, { recursive: current.recursive }, (_eventType, filename) => {
+          if (watchedRoot !== root) return
+          // Known unrelated parent events cannot affect either store. Filter before
+          // resolving active metadata or statting the watched directories; missing
+          // filenames retain the conservative rescan required by fs.watch's API.
+          if (filename != null) {
+            const child = filename.toString().split(/[\\/]/)[0]
+            if (path === root && child !== DEFAULT_PROOF_DIR && child !== relative(root, legacyParent)) return
+            if (path === legacyParent && child !== relative(legacyParent, legacy)) return
+          }
+          const treeChanged = arm(root)
+          if (path === watchedStoreDir || treeChanged) notify('files')
+        })
+        watchers.set(path, { ...current, close: () => watcher.close() })
+        changed = true
+      } catch (err) {
+        orca?.log(`watch ${path} failed: ${messageOf(err)}`)
+      }
+    }
+    return changed
   }
 
   async function rearm(): Promise<void> {
@@ -593,6 +623,7 @@ export function createWorker(deps: WorkerDeps) {
       'debug.press',
       guard(async (input: { control: string; proofId?: string; label?: string; timeoutMs?: number }) => {
         if (typeof input?.control !== 'string' || !input.control) throw panelError('invalid', 'control is required.')
+        const pluginKey = await resolvePluginKey()
         const nonce = `${now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
         const payload = {
           nonce,
@@ -611,7 +642,7 @@ export function createWorker(deps: WorkerDeps) {
               ok: false,
               detail: press.claimedBy
                 ? `A panel took the press but did not report back within ${timeoutMs} ms.`
-                : `no_panel: No GIF Proofs panel answered within ${timeoutMs} ms. Open it with: orca plugin open local.agent-gif-proof --panel gif-proofs`
+                : `no_panel: No GIF Proofs panel answered within ${timeoutMs} ms. Open it with: orca plugin open ${pluginKey} --panel gif-proofs`
             })
           }, timeoutMs)
         })

@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import type { TestContext } from 'node:test'
+import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 
 import { installSkill, uninstallSkill } from './skill-install.ts'
 
 const frontmatter = '---\nname: gif-proof\n---\n'
 const originalMarkdown = frontmatter
-  + '<!-- cli-path -->Run the CLI as `orca-gif-proof`.\n\n# GIF proof\n'
+  + '<!-- cli-path -->Run the CLI as `gif-proof`.\n\n# GIF proof\n'
 const asset = Buffer.from([0, 127, 255])
 
 async function fixture(t: TestContext) {
-  const temporary = await mkdtemp(join(tmpdir(), 'orca-gif-proof-install-'))
+  const temporary = await mkdtemp(join(tmpdir(), 'gif-proof-install-'))
   t.after(() => rm(temporary, { recursive: true, force: true }))
   const root = join(temporary, 'worktree')
   const home = join(temporary, 'home')
@@ -29,9 +32,9 @@ async function fixture(t: TestContext) {
     writeFile(join(source, 'assets', 'sample.bin'), asset),
   ])
 
-  const cliPath = join(pluginDir, 'bin', 'orca-gif-proof')
-  const instruction = 'Run the CLI as `' + cliPath
-    + '`; the examples below shorten it to `orca-gif-proof`.'
+  const cliPath = join(pluginDir, 'bin', 'gif-proof')
+  const instruction = "Run the CLI as `node '" + cliPath + "'"
+    + '`; the examples below shorten it to `gif-proof`.'
   return { root, home, pluginDir, source, instruction }
 }
 
@@ -121,5 +124,35 @@ test('reports a missing source folder and a missing source SKILL.md', async (t) 
   await assert.rejects(installSkill(opts), /source folder is missing/)
   for (const target of targets(root)) {
     await assert.rejects(readFile(resolve(target, 'assets', 'sample.bin')), { code: 'ENOENT' })
+  }
+})
+
+test('the installed command handles spaces, apostrophes and shell metacharacters', { skip: process.platform === 'win32' }, async (t) => {
+  const { root, home, source } = await fixture(t)
+  const pluginDir = join(root, "plugin's $cash & tools")
+  await mkdir(join(pluginDir, 'bin'), { recursive: true })
+  await mkdir(join(pluginDir, 'skills', 'gif-proof'), { recursive: true })
+  await writeFile(join(pluginDir, 'skills', 'gif-proof', 'SKILL.md'), originalMarkdown)
+  await writeFile(join(pluginDir, 'bin', 'gif-proof'), 'console.log("portable command")')
+  await installSkill({ root, home, pluginDir, scope: 'worktree' })
+  const markdown = await readFile(join(targets(root)[0], 'SKILL.md'), 'utf8')
+  const command = /Run the CLI as `([^`]+)`/.exec(markdown)?.[1]
+  assert.ok(command)
+  const result = await promisify(execFile)('/bin/sh', ['-c', command], { cwd: source })
+  assert.equal(result.stdout.trim(), 'portable command')
+})
+
+test('the installed real skill invokes the neutral CLI from outside the package', { skip: process.platform === 'win32' }, async (t) => {
+  const { root, home } = await fixture(t)
+  const pluginDir = fileURLToPath(new URL('../../', import.meta.url))
+  await installSkill({ root, home, pluginDir, scope: 'worktree' })
+  for (const target of targets(root)) {
+    const markdown = await readFile(join(target, 'SKILL.md'), 'utf8')
+    const command = /Run the CLI as `([^`]+)`/.exec(markdown)?.[1]
+    assert.ok(command)
+    assert.match(command, /bin\/gif-proof/)
+    const result = await promisify(execFile)('/bin/sh', ['-c', command + ' status --json'], { cwd: home })
+    assert.deepEqual(JSON.parse(result.stdout), { ok: true, result: null })
+    assert.equal(result.stderr, '')
   }
 })

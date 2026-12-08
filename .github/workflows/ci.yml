@@ -1,0 +1,46 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: node:22-trixie
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install recording tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ffmpeg chromium fonts-noto-cjk fontconfig
+      - name: Run CLI, renderer and panel logic tests
+        env:
+          ORCA_GIF_PROOF_TEST_CHROME: chromium
+        run: |
+          node bin/gif-proof --help
+          node --run test
+      - name: Record the offline quick start
+        run: |
+          # Chromium runs as root in this disposable job container. Only open the bundled fixture.
+          export ORCA_GIF_PROOF_CHROME="$(mktemp)"
+          printf '%s\n' '#!/bin/sh' 'exec chromium --no-sandbox "$@"' > "$ORCA_GIF_PROOF_CHROME"
+          chmod +x "$ORCA_GIF_PROOF_CHROME"
+          export HOME="$(mktemp -d)"
+          node bin/gif-proof install-skill --scope user
+          test -s "$HOME/.claude/skills/gif-proof/SKILL.md"
+          test -s "$HOME/.agents/skills/gif-proof/SKILL.md"
+          node bin/gif-proof doctor
+          node bin/gif-proof start --url "$(node -p "require('node:url').pathToFileURL('docs/try.html').href")"
+          node bin/gif-proof act click summary
+          node bin/gif-proof snap --label "Opened the field note"
+          node bin/gif-proof finish --out ./first-proof.gif
+          test -s .gif-proofs/first-proof.gif
+          node bin/orca-gif-proof list
+          ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames first-proof.gif

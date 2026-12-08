@@ -4,9 +4,13 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions, Session, StartOptions } from './core/types.ts'
 import type { PanelState } from './protocol.ts'
-import { CHUNK_BYTES, createWorker, RECORDER_LIMITS, type StoreModule } from './worker-app.ts'
+import { CHUNK_BYTES, createWorker, RECORDER_LIMITS, type StoreModule, type Watch } from './worker-app.ts'
+import { resolveProofDir } from './core/storage.ts'
 
 const WS = 'identity:wt2:local:aaa'
 const OTHER = 'identity:wt2:local:bbb'
@@ -50,7 +54,7 @@ function fakeStore(): Fake {
         new FakeProofError('ffmpeg_missing', 'ffmpeg was not found', 'Install it: sudo dnf install ffmpeg')
       const store: ProofStore = {
         root,
-        dir: join(root, '.orca', 'gif-proofs'),
+        dir: resolveProofDir(root),
         async preflight(): Promise<Preflight> {
           const ok = fake.ffmpegOk(opts)
           return {
@@ -60,6 +64,7 @@ function fakeStore(): Fake {
           }
         },
         async start(o = {}) {
+          mkdirSync(store.dir, { recursive: true })
           if (fake.sessions.get(root)) throw new FakeProofError('session_active', 'A session is already recording', 'Pass --force to replace it.')
           fake.starts.push(o)
           const recorder = o.auto
@@ -94,7 +99,7 @@ function fakeStore(): Fake {
           const s = fake.sessions.get(root)
           if (!s) throw new FakeProofError('no_session', 'No session is recording', 'Run orca-gif-proof start first.')
           const id = `proof-${list().length + 1}`
-          const path = join(root, '.orca', 'gif-proofs', `${id}.gif`)
+          const path = join(store.dir, `${id}.gif`)
           writeFileSync(path, Buffer.from('GIF89a'))
           const p = proof(root, id, 100 + list().length, 6)
           fake.proofs.set(root, [p, ...list()])
@@ -130,8 +135,8 @@ function fakeStore(): Fake {
 function proof(root: string, id: string, createdAt: number, bytes: number, labels: string[] = []): Proof {
   return {
     id,
-    path: join(root, '.orca', 'gif-proofs', `${id}.gif`),
-    embedPath: `.orca/gif-proofs/${id}.gif`,
+    path: join(resolveProofDir(root), `${id}.gif`),
+    embedPath: `${resolveProofDir(root) === join(root, '.gif-proofs') ? '.gif-proofs' : '.orca/gif-proofs'}/${id}.gif`,
     createdAt,
     worktree: root,
     worktreeName: 'wt',
@@ -161,11 +166,14 @@ afterEach(async () => {
   rmSync(other, { recursive: true, force: true })
 })
 
-async function setup(opts: { copied?: string | null; focused?: string | null } = {}) {
+async function setup(opts: { copied?: string | null; focused?: string | null; workerFactory?: typeof createWorker; legacy?: boolean; watch?: Watch | 'real'; prepare?: (root: string) => void } = {}) {
   root = mkdtempSync(join(tmpdir(), 'gif-proof-ws-'))
   other = mkdtempSync(join(tmpdir(), 'gif-proof-other-'))
-  mkdirSync(join(root, '.orca', 'gif-proofs'), { recursive: true })
-  mkdirSync(join(other, '.orca', 'gif-proofs'), { recursive: true })
+  if (opts.legacy !== false) {
+    mkdirSync(join(root, '.orca', 'gif-proofs'), { recursive: true })
+    mkdirSync(join(other, '.orca', 'gif-proofs'), { recursive: true })
+  }
+  opts.prepare?.(root)
   const focused = opts.focused === undefined ? WS : opts.focused
   const host = mockHost({
     results: {
@@ -183,9 +191,9 @@ async function setup(opts: { copied?: string | null; focused?: string | null } =
   })
   const fake = fakeStore()
   const copies: string[] = []
-  const app = createWorker({
+  const app = (opts.workerFactory ?? createWorker)({
     loadStore: async () => fake.module,
-    watch: null,
+    watch: opts.watch === 'real' ? undefined : opts.watch ?? null,
     debounceMs: 0,
     orcaBin: null,
     copyText: async (text) => {
@@ -206,6 +214,126 @@ async function rejection(p: Promise<unknown>): Promise<Error & { code?: string }
   }
   throw new Error('expected a rejection')
 }
+
+test('normal panel startup uses neutral storage and internal Markdown in a new project', async () => {
+  const { worker, fake, copies } = await setup({ legacy: false })
+  fake.proofs.set(root, [proof(root, 'new', 20, 6, ['Saved'])])
+  const state = await worker.request('proofs.state', {}) as PanelState
+  assert.equal(state.proofs[0].embedPath, '.gif-proofs/new.gif')
+  assert.equal(state.proofs[0].path, join(root, '.gif-proofs/new.gif'))
+  await worker.request('proofs.copy', { text: state.proofs[0].markdown })
+  assert.deepEqual(copies, ['![GIF proof: Saved](.gif-proofs/new.gif)'])
+})
+
+test('watchers follow storage creation and fallback without rescanning unrelated project edits', async () => {
+  type Observed = { recursive: boolean; change: Parameters<Watch>[2] }
+  const observed = new Map<string, Observed>()
+  const watch: Watch = (path, opts, change) => {
+    const entry = { recursive: opts.recursive, change }
+    observed.set(path, entry)
+    return { close: () => { if (observed.get(path) === entry) observed.delete(path) } }
+  }
+  const { worker, fake } = await setup({ legacy: false, watch })
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10))
+  await worker.request('proofs.state', {})
+  await settle()
+  assert.equal(observed.get(root)?.recursive, false)
+  const posts = worker.posts.length
+  writeFileSync(join(root, 'unrelated.txt'), 'ordinary project edit')
+  observed.get(root)!.change('change', 'unrelated.txt')
+  observed.get(root)!.change('change', Buffer.from('unrelated.txt'))
+  await settle()
+  assert.equal(worker.posts.length, posts, 'parent events with unchanged storage do not refresh panels')
+
+  const neutral = join(root, '.gif-proofs')
+  mkdirSync(join(neutral, 's1'), { recursive: true })
+  writeFileSync(join(neutral, 's1/session.json'), JSON.stringify({ id: 's1', frames: [] }))
+  writeFileSync(join(neutral, 'active.json'), JSON.stringify({ sessionId: 's1' }))
+  observed.get(root)!.change()
+  await settle()
+  assert.equal(observed.get(neutral)?.recursive, true)
+  assert.ok(worker.posts.length > posts)
+  const legacyParent = join(root, '.orca')
+  mkdirSync(legacyParent)
+  observed.get(root)!.change()
+  const legacy = join(legacyParent, 'gif-proofs')
+  mkdirSync(legacy)
+  observed.get(legacyParent)!.change()
+  assert.equal(observed.has(neutral), true, 'legacy creation leaves an active neutral recording selected')
+  assert.equal(observed.get(legacy)?.recursive, true, 'the other store stays watched for active-session changes')
+  await worker.request('proofs.state', {})
+  assert.equal(fake.created.length, 1, 'cached store still addresses the active neutral recording')
+
+  rmSync(join(neutral, 'active.json'))
+  observed.get(neutral)!.change()
+  assert.equal(observed.get(legacy)?.recursive, true)
+  assert.equal(observed.get(neutral)?.recursive, true, 'both stores stay watched across selection changes')
+  await worker.request('proofs.state', {})
+  assert.equal(fake.created.length, 2, 'cache resolves again when the selected store changes')
+  rmSync(legacy, { recursive: true })
+  observed.get(legacyParent)!.change()
+  assert.equal(observed.get(neutral)?.recursive, true, 'removing legacy storage falls back to neutral storage')
+  await worker.deactivate()
+  assert.equal(observed.size, 0, 'all watchers close when the worker stops')
+})
+
+const filePosts = (worker: TestWorker) => worker.posts.filter(p => p.event === 'proofs.changed' && (p.payload as { reason: string }).reason === 'files').length
+
+async function waitForFilePost(worker: TestWorker, before: number): Promise<void> {
+  const until = Date.now() + 2000
+  while (Date.now() < until) {
+    if (filePosts(worker) > before) return
+    await delay(10)
+  }
+  assert.ok(filePosts(worker) > before, 'a real filesystem write must notify the panel')
+}
+
+test('real filesystem: starting a session in an existing nonselected store wakes the panel and switches its cache', async () => {
+  const { worker, fake } = await setup({
+    watch: 'real',
+    prepare: root => {
+      const neutral = join(root, '.gif-proofs')
+      mkdirSync(join(neutral, 'neutral-session'), { recursive: true })
+      writeFileSync(join(neutral, 'neutral-session/session.json'), JSON.stringify({ id: 'neutral-session', frames: [] }))
+      writeFileSync(join(neutral, 'active.json'), JSON.stringify({ sessionId: 'neutral-session' }))
+    },
+  })
+  await worker.request('proofs.state', {})
+  await delay(100)
+  assert.equal(resolveProofDir(root), join(root, '.gif-proofs'))
+  assert.equal(fake.created.length, 1)
+  const before = filePosts(worker)
+  const legacy = join(root, '.orca/gif-proofs')
+  mkdirSync(join(legacy, 'legacy-session'))
+  writeFileSync(join(legacy, 'legacy-session/session.json'), JSON.stringify({ id: 'legacy-session', frames: [] }))
+  writeFileSync(join(legacy, 'active.json'), JSON.stringify({ sessionId: 'legacy-session' }))
+  assert.equal(resolveProofDir(root), legacy, 'both active sessions retain legacy precedence')
+  await waitForFilePost(worker, before)
+  await worker.request('proofs.state', {})
+  assert.equal(fake.created.length, 2, 'the notification lets the panel select the legacy store')
+  await delay(150)
+  const quiet = filePosts(worker)
+  writeFileSync(join(root, 'unrelated.txt'), 'ordinary project edit')
+  writeFileSync(join(root, '.orca/unrelated.json'), '{}')
+  await delay(150)
+  assert.equal(filePosts(worker), quiet, 'unrelated root and legacy-parent writes do not refresh the panel')
+})
+
+test('real filesystem: deleting and immediately recreating the selected folder does not orphan its watcher', async () => {
+  const { worker, fake } = await setup({ legacy: false, watch: 'real', prepare: root => mkdirSync(join(root, '.gif-proofs')) })
+  await worker.request('proofs.state', {})
+  await delay(100)
+  const dir = join(root, '.gif-proofs')
+  rmSync(dir, { recursive: true })
+  mkdirSync(dir)
+  // Let removal/replacement events drain so they cannot satisfy the later write assertion.
+  await delay(150)
+  const before = filePosts(worker)
+  writeFileSync(join(dir, 'after-replacement.gif'), 'GIF89a')
+  await waitForFilePost(worker, before)
+  await worker.request('proofs.state', {})
+  assert.equal(fake.created.length, 1, 'same-path replacement keeps the store cache while reattaching its watcher')
+})
 
 test('state for the focused workspace, newest first, with Markdown', async () => {
   const { worker, fake } = await setup()
@@ -524,7 +652,30 @@ test('debug.press with no panel times out with no_panel', async () => {
   const out = (await worker.request('debug.press', { control: 'record', timeoutMs: 100 })) as { ok: boolean; detail: string }
   assert.equal(out.ok, false)
   assert.match(out.detail, /^no_panel: /)
+  assert.match(out.detail, /orca plugin open local\.agent-gif-proof --panel gif-proofs$/)
 })
+
+for (const pluginKey of ['matercomus.agent-gif-proof', 'fork-owner.agent-gif-proof']) {
+  test(`debug.press open hint names this installed plugin: ${pluginKey}`, async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'gif-proof-identity-'))
+    try {
+      const pluginDir = join(fixture, 'plugins', pluginKey, 'a'.repeat(64))
+      await mkdir(join(pluginDir, 'src/core'), { recursive: true })
+      await writeFile(join(fixture, 'package.json'), '{"type":"module"}')
+      await writeFile(join(pluginDir, 'orca-plugin.json'), '{"id":"agent-gif-proof"}')
+      for (const file of ['worker-app.ts', 'core/plugin-identity.ts', 'core/storage.ts', 'core/proof-paths.ts']) {
+        await cp(fileURLToPath(new URL(file, import.meta.url)), join(pluginDir, 'src', file))
+      }
+      const relocated = await import(pathToFileURL(join(pluginDir, 'src/worker-app.ts')).href)
+      const { worker } = await setup({ workerFactory: relocated.createWorker })
+      const out = await worker.request('debug.press', { control: 'record', timeoutMs: 100 }) as { ok: boolean; detail: string }
+      assert.equal(out.ok, false)
+      assert.equal(out.detail, `no_panel: No GIF Proofs panel answered within 100 ms. Open it with: orca plugin open ${pluginKey} --panel gif-proofs`)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+}
 
 test('missing video fields read as null; debug videoStandIn gives a proof its MP4 and offers video', async () => {
   const { worker, fake } = await setup()

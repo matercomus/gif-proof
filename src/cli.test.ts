@@ -16,7 +16,7 @@ async function cli(fake: FakeOptions = {}, screencast: Partial<ScreencastFns> = 
   const io = (): Partial<CliIo> & { out: string[]; err: string[] } => {
     const out: string[] = []
     const err: string[] = []
-    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: {}, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {}, screencast: sc } }
+    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: { ORCA_CLI_COMMAND: 'orca' }, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {}, screencast: sc } }
   }
   const call = async (...argv: string[]) => {
     const i = io()
@@ -58,7 +58,7 @@ test('--help and --version', async () => {
   try {
     const h = await t.call('--help')
     assert.equal(h.code, 0)
-    assert.match(h.out, /orca-gif-proof start/)
+    assert.match(h.out, /gif-proof start/)
     assert.match(h.out, /install-skill/)
     const v = await t.call('--version')
     assert.equal(v.code, 0)
@@ -141,13 +141,13 @@ test('human output says what to do next', async () => {
     assert.match(started.out, /capturing every 0\.25 s/)
     assert.match(started.out, /Just do your work/)
     assert.match(started.out, /snap --label/)
-    assert.match(started.out, /orca-gif-proof finish/)
+    assert.match(started.out, /gif-proof finish/)
     await writeFile(path.join(t.root, 'a.png'), pngBytes(640, 480))
     assert.match((await t.call('snap', '--file', 'a.png', '--label', 'Step')).out, /Frame 1 captured from file: Step/)
     const fin = await t.call('finish')
     assert.equal(fin.code, 0)
     assert.match(fin.out, /GIF proof: .*proof-20261204-090507\.gif/)
-    assert.match(fin.out, /!\[GIF proof: Step\]\(\.orca\/gif-proofs\/proof-20261204-090507\.gif\)/)
+    assert.match(fin.out, /!\[GIF proof: Step\]\(\.gif-proofs\/proof-20261204-090507\.gif\)/)
     const noSession = await t.call('snap', '--file', 'a.png')
     assert.equal(noSession.code, 1)
     assert.match(noSession.err, /No session is recording\nStart one/)
@@ -213,6 +213,31 @@ test('doctor ok', async () => {
   }
 })
 
+test('standalone doctor omits unavailable optional integrations and preserves JSON fields', async () => {
+  const t = await cli({ orcaStatus: false })
+  try {
+    const human = await t.call('doctor')
+    assert.equal(human.code, 0)
+    assert.equal(human.err, '')
+    assert.doesNotMatch(human.out, /(?:^|\n)(?:orca|video):|GNOME|stills/i)
+    assert.match(human.out, /ffmpeg:/)
+    assert.match(human.out, /smooth \(default\):/)
+    const json = await t.json('doctor')
+    assert.equal(json.body.result.orca.ok, false)
+    assert.equal(json.body.result.screencast.ok, false)
+  } finally {
+    await t.cleanup()
+  }
+  const missing = await cli({ noFfmpeg: true, orcaStatus: false })
+  try {
+    const human = await missing.call('doctor')
+    assert.equal(human.code, 3)
+    assert.doesNotMatch(human.out + human.err, /(?:^|\n)(?:orca|video):|GNOME/i)
+  } finally {
+    await missing.cleanup()
+  }
+})
+
 test('--worktree resolves through orca worktree show', async () => {
   const t = await cli()
   try {
@@ -269,7 +294,7 @@ test('start: automatic by default, --manual, recorder options, status, record', 
     const out: string[] = []
     let clock = T0
     const r = await main(['record', '--session', id], {
-      stdout: (s) => out.push(s), stderr: () => {}, cwd: t.root, env: {}, run: t.run, now: () => T0,
+      stdout: (s) => out.push(s), stderr: () => {}, cwd: t.root, env: { ORCA_CLI_COMMAND: 'orca' }, run: t.run, now: () => T0,
       storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {} },
       recordOptions: { now: () => clock, sleep: async (ms) => { clock += ms }, signal: new AbortController().signal, overlap: 1, pointer: null },
     })
@@ -336,7 +361,7 @@ test('start --video: falls back with one sentence and exit 0; status and doctor 
     const f = await v.call('finish', '--fps', '2')
     assert.equal(f.code, 2, '--fps with a video session is a usage error')
     assert.match(f.err, /fps does not apply\nFinish without --fps\./)
-    assert.match((await v.call('--help')).out, /start --video also records the Orca window at 30 frames a second/)
+    assert.match((await v.call('--help')).out, /--video enables desktop video on GNOME Wayland and falls back to stills/)
   } finally {
     await v.cleanup()
   }

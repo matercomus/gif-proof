@@ -763,9 +763,9 @@ function drawEmpty(wsName: string, canRecord: boolean): void {
   const box = section('empty')
   const cmds = el('ul', 'cmds')
   const rows: [string, string][] = [
-    ['orca-gif-proof start', 'Start recording; frames are kept as the screen changes'],
-    ['orca-gif-proof finish', 'Stop and export the GIF; it appears here'],
-    ['orca-gif-proof snap --label "Saved the form"', 'Optional: a labelled frame at a key moment']
+    ['gif-proof start --steps', 'Record this workspace’s browser tab or Orca window'],
+    ['gif-proof finish', 'Stop and export the GIF; it appears here'],
+    ['gif-proof snap --label "Saved the form"', 'Optional: a labelled frame at a key moment']
   ]
   for (const [cmd, what] of rows) {
     const li = el('li')
@@ -774,7 +774,7 @@ function drawEmpty(wsName: string, canRecord: boolean): void {
   }
   const parts: Node[] = [
     el('h2', 'msg-title', 'No proofs yet'),
-    el('p', 'msg-text', `An agent records a GIF proof of its work in ${wsName || 'this worktree'} with two commands:`),
+    el('p', 'msg-text', `An agent records a GIF proof of its work in ${wsName || 'this worktree'} with these commands:`),
     cmds
   ]
   if (canRecord) parts.push(el('p', 'msg-text', 'Or press Record above, then Stop & export.'))
