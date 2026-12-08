@@ -16,9 +16,7 @@ added by the recorder. Source sites and their owners do not endorse these exampl
 
 ## Try the same steps
 
-Run `bin/orca-gif-proof` from an isolated Git recording directory. Export there,
-then copy the finished GIFs to the destination; `finish --out` stays inside the
-recording worktree.
+From the project where the GIF should live, run the clone’s CLI with Node. The commands below are arguments to `gif-proof`. Use `finish --out` with a path inside the recording project.
 
 1. **Python:** `start --url https://www.python.org/about/`, then `snap` the opening
    state with a `highlight` and numbered `badge` on `h1`. Run `act scroll 510`,

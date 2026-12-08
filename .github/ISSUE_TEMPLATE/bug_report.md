@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Help reproduce a recording, export or panel problem
+about: Help reproduce a recording, export or agent integration problem
 title: ''
 labels: ''
 assignees: ''
@@ -8,7 +8,7 @@ assignees: ''
 
 ## What happened?
 
-What did you expect to see in the recording or in Orca?
+What did you expect the CLI, recording or integration to do?
 
 ## How can we reproduce it?
 
@@ -16,4 +16,4 @@ Include the shortest command sequence that shows the problem. A public page or a
 
 ## Environment
 
-Include your OS, Node version and `orca-gif-proof doctor` output. For panel issues, add your Orca version. Remove private paths, URLs and account details before posting.
+Include your OS, Node version and `gif-proof doctor` output. For panel issues, add your Orca version. Remove private paths, URLs and account details before posting.

@@ -1,4 +1,4 @@
-# Contributing to Agent GIF Proof
+# Contributing to GIF Proof
 
 A report from a desktop we haven’t tested is a contribution. Try the [quick start](README.md#record-your-first-gif), open the exported GIF, and tell us what played, what looked wrong, and which versions you used. If you want to send a patch, fork the repo, make a branch from `main`, and open a pull request back to `main`.
 
