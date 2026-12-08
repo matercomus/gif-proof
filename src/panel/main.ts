@@ -11,7 +11,6 @@ const els = {
   header: $('header'),
   wsName: $('ws-name'),
   wsBranch: $('ws-branch'),
-  pinned: $('pinned'),
   record: $('record'),
   ffmpeg: $('ffmpeg'),
   ffmpegHint: $('ffmpeg-hint'),
@@ -72,7 +71,7 @@ function refresh(fresh = false): Promise<void> {
       const wantFresh = freshAgain
       freshAgain = false
       try {
-        // No workspaceId: the worker picks the pinned or focused workspace, so focus moves follow.
+        // No workspaceId: the worker picks the focused workspace.
         setState(await orca.plugin.request('proofs.state', wantFresh ? { fresh: true } : {}))
         loadError = null
       } catch (err) {
@@ -235,7 +234,6 @@ const actions: Record<string, (el: HTMLElement) => Promise<Result>> = {
       const text = cardOf(proof, Date.now(), locale).markdown
       let via = 'clipboard'
       try {
-        if (state?.debug.noClipboard) throw new Error('debug: no clipboard')
         await navigator.clipboard.writeText(text)
       } catch {
         const out = await orca.plugin.request('proofs.copy', { text })
@@ -347,15 +345,12 @@ function cardReport(id: string, r: Result, err: boolean): void {
   } else cardStatus.set(id, { text: humanDetail(r), err: true, ...(r.code ? { code: r.code } : {}) })
 }
 
-/** The last action a click started, so `debug.press` can wait for it. */
-let lastAction: Promise<Result> | null = null
-
 document.addEventListener('click', (ev) => {
   const el = (ev.target as Element | null)?.closest<HTMLElement>('button[data-control]')
   if (!el || (el as HTMLButtonElement).disabled) return
   const fn = actions[el.dataset.control ?? '']
   if (!fn) return
-  lastAction = fn(el).catch((err) => ({ ok: false, detail: String((err as Error)?.message ?? err) }))
+  void fn(el).catch((err) => setRecStatus(String((err as Error)?.message ?? err), true))
 })
 
 els.video.addEventListener('change', () => render())
@@ -364,54 +359,6 @@ els.label.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Enter') return
   ev.preventDefault()
   document.querySelector<HTMLButtonElement>('button[data-control="add-frame"]')?.click()
-})
-
-// ----- debug.press driver ---------------------------------------------------------------------
-
-function isShown(el: HTMLElement): boolean {
-  return !el.closest('[hidden]') && el.getClientRects().length > 0
-}
-
-function screenName(): string {
-  if (loadError && !state) return 'error'
-  if (!state) return 'loading'
-  const v = viewOf(state, Date.now(), locale)
-  return v.record.kind === 'hidden' ? v.body.kind : `${v.record.kind}, ${v.body.kind}`
-}
-
-orca.plugin.on('debug.press', async ({ nonce, control, proofId, label }) => {
-  const { go } = await orca.plugin.request('debug.claim', { nonce })
-  if (!go) return
-  let result: Result
-  try {
-    // A panel that just opened answers once its first state is in.
-    if (!state) await refresh()
-    if (typeof label === 'string') els.label.value = label
-    if (control === 'top') {
-      // Not a button: scrolls the panel to its header, for screenshots.
-      window.scrollTo(0, 0)
-      await orca.plugin.request('debug.result', { nonce, ok: true, detail: `Scrolled to the top (screen: ${screenName()}).` })
-      return
-    }
-    const which = `[data-control="${CSS.escape(control)}"]${proofId ? `[data-proof-id="${CSS.escape(proofId)}"]` : ''}`
-    // Buttons, and the video checkbox (a press toggles it).
-    const sel = `button${which}, input[type="checkbox"]${which}`
-    const el = [...document.querySelectorAll<HTMLButtonElement>(sel)].find(isShown)
-    if (!el) {
-      result = { ok: false, detail: `No "${control}" control is showing${proofId ? ` for ${proofId}` : ''} (screen: ${screenName()}).` }
-    } else if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
-      result = { ok: false, detail: `"${control}" is disabled right now (screen: ${screenName()}).` }
-    } else {
-      lastAction = null
-      el.click()
-      const started = lastAction as Promise<Result> | null
-      const box = el instanceof HTMLInputElement ? `${control} is now ${el.checked ? 'checked' : 'unchecked'}.` : null
-      result = started ? await started : { ok: true, detail: box ?? 'Clicked; it started no request.' }
-    }
-  } catch (err) {
-    result = { ok: false, detail: String((err as Error)?.message ?? err) }
-  }
-  await orca.plugin.request('debug.result', { nonce, ...result })
 })
 
 // ----- GIF bytes --------------------------------------------------------------------------------
@@ -655,7 +602,6 @@ function render(): void {
     els.wsBranch.textContent = view.header.branch ?? 'Folder, no Git branch'
     els.wsBranch.classList.toggle('plain', !view.header.branch)
     els.wsBranch.title = view.header.branch ?? ''
-    els.pinned.hidden = !view.header.pinned
   }
 
   // Record area

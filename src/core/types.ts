@@ -279,6 +279,8 @@ export type ProofStoreOptions = {
   /** Whether a pid is alive, and how to stop it. Defaults use `process.kill`. */
   isAlive?: (pid: number) => boolean
   stopProcess?: (pid: number) => Promise<void>
+  /** Verifies the detached recorder command, session and project against Linux procfs. */
+  isRecorderProcess?: (pid: number, sessionId: string, root: string) => Promise<boolean>
   /**
    * Whether a live pid is still the screen recording helper, before it is signalled. Default:
    * `/proc/<pid>/cmdline` names gnome-screencast.js on Linux; true elsewhere.

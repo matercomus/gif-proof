@@ -76,6 +76,7 @@ async function setup(o: { sc?: Partial<ScreencastFns>; fake?: FakeOptions; start
     },
     isAlive: (pid) => alive.has(pid),
     isScreencastHelper: (pid) => (o.isHelper ? o.isHelper(pid) : Promise.resolve(true)),
+    isRecorderProcess: async () => true,
     stopProcess: async (pid) => {
       log.signalled.push(pid)
       alive.delete(pid)

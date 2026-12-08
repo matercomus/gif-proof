@@ -97,6 +97,7 @@ test('force-killed recorder scratch is scrubbed before failed finish and retry, 
       ])
       return child.pid!
     },
+    isRecorderProcess: async () => true,
     stopProcess: async pid => {
       stopCalls++
       assert.equal(pid, child!.pid)
@@ -160,6 +161,7 @@ test('early failed finish scrubs dead owners but preserves running recorders and
     root, run: f.run, orcaBin: 'orca', ffmpegBin: 'ffmpeg',
     spawnRecorder: () => recorder,
     isAlive: pid => alive.has(pid),
+    isRecorderProcess: async () => true,
     stopProcess: async () => { stopCalls++ },
   })
   const session = await store.start({ auto: true, source: 'window', annotations: [redact] })

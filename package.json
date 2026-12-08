@@ -1,6 +1,6 @@
 {
   "name": "gif-proof",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Record browser walkthroughs as captioned GIFs, with smooth cursor motion, annotations and mosaic redaction.",
   "type": "module",

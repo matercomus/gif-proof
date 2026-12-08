@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "agent-gif-proof",
   "name": "GIF Proof",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Record captioned GIF walkthroughs of agent work and browse them in the GIF Proofs panel for the focused worktree.",
   "repository": "https://github.com/matercomus/gif-proof",
   "homepage": "https://github.com/matercomus/gif-proof#readme",

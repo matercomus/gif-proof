@@ -88,8 +88,7 @@ const PANEL_CODES = [
   'no_workspace',
   'not_local',
   'unknown_workspace',
-  'store_unavailable',
-  'no_panel'
+  'store_unavailable'
 ] as const
 const CODE_PREFIX = new RegExp(`(?:^|: )(${PANEL_CODES.join('|')}): ([\\s\\S]*)$`)
 
@@ -138,7 +137,6 @@ export type Header = {
   /** e.g. "Updated 3 min ago"; absolute time in `updatedTitle`. */
   updated: string
   updatedTitle: string
-  pinned: boolean
 }
 
 export type RecordView =
@@ -291,8 +289,7 @@ export function viewOf(state: PanelState, now: number, locale?: string): View {
     title: state.workspace.name,
     branch: state.workspace.branch,
     updated: `Updated ${formatRelative(state.changedAt, now, locale)}`,
-    updatedTitle: `Last change seen ${formatAbsolute(state.changedAt, locale)}`,
-    pinned: state.debug.workspaceId !== null
+    updatedTitle: `Last change seen ${formatAbsolute(state.changedAt, locale)}`
   }
   const pf = state.preflight
   const captionWarning =

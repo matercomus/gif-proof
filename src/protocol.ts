@@ -22,21 +22,6 @@ export type ProofCard = Proof & {
   markdown: string
 }
 
-/** Development overrides held in the worker's memory (reset by a worker restart). */
-export type DebugConfig = {
-  /** ffmpeg command the store calls instead of `ffmpeg`; a missing one shows the ffmpeg-missing state. */
-  ffmpegBin: string | null
-  /** Workspace id used instead of the focused one; `debug:none` and `debug:remote` stand in for those states. */
-  workspaceId: string | null
-  /** Makes `proofs.copy` find no clipboard tool, to see the panel's fallback without touching the real clipboard. */
-  noClipboard: boolean
-  /**
-   * Until the store records video: reports screen recording as available, and gives a proof
-   * whose `.mp4` sits beside its GIF a `video`, so the video states can be seen. Off by default.
-   */
-  videoStandIn: boolean
-}
-
 /** Everything the panel draws, for one workspace. */
 export type PanelState = {
   /** The target workspace, or null when there is none or it is not on this machine. */
@@ -51,7 +36,6 @@ export type PanelState = {
   proofs: ProofCard[]
   /** When the worker last saw the resolved proof directory change (ms), or started watching. */
   changedAt: number
-  debug: DebugConfig
   /**
    * The limits the worker starts the recorder with, so the panel can say how long a recording
    * may run before it starts one. A running session's own limits are in `active.recorder`.
@@ -68,7 +52,7 @@ export type RecorderLimits = { maxFrames: number; maxSeconds: number }
  */
 export type PanelErrorCode =
   | ProofErrorCode
-  /** No workspace is focused or pinned. */
+  /** No workspace is focused. */
   | 'no_workspace'
   /** The workspace is on another host. */
   | 'not_local'
@@ -76,10 +60,8 @@ export type PanelErrorCode =
   | 'unknown_workspace'
   /** `src/core/proof-store.ts` failed to load or to build a store. */
   | 'store_unavailable'
-  /** `debug.press`: no panel answered. */
-  | 'no_panel'
 
-/** Requests take an optional `workspaceId` (from `workspace.list`); default: the pinned, else the focused one. */
+/** Requests take an optional `workspaceId` (from `workspace.list`); default: the focused workspace. */
 type Target = { workspaceId?: string }
 
 declare module 'orca' {
@@ -110,31 +92,9 @@ declare module 'orca' {
     'proofs.open': { input: Target & { id: string }; output: { opened: boolean } }
     /** Clipboard fallback for frames that cannot write it themselves. `tool`: the command that worked. */
     'proofs.copy': { input: { text: string }; output: { copied: boolean; tool: string | null } }
-    /**
-     * Development overrides. Fields given replace the current value (`null` clears); answers
-     * the overrides now in force and posts `proofs.changed`.
-     */
-    'debug.config': { input: Partial<DebugConfig> | null; output: DebugConfig }
-    /**
-     * Development driver (`orca plugin dev request . debug.press`): asks the open panel to
-     * click one of its own controls (`data-control`, plus `data-proof-id` for card controls),
-     * waits for the request it caused to settle, and answers what the panel reports back.
-     * Controls: `record`, `stop-export`, `add-frame` (with `label`), `discard`, `discard-confirm`, `discard-cancel`,
-     * `recheck`, `retry`, `video` (toggles the video checkbox); cards: `copy`, `open`, `delete`, `delete-confirm`, `delete-cancel`, `play`, `pause`, `view` (the picture: opens the GIF).
-     * `label` fills the extra-frame label field first. `control: "top"` only scrolls the panel up.
-     */
-    'debug.press': {
-      input: { control: string; proofId?: string; label?: string; timeoutMs?: number }
-      output: { ok: boolean; detail: string; panels: number }
-    }
-    /** A panel asks to act on a `debug.press`; only the first panel gets `go: true`. */
-    'debug.claim': { input: { nonce: string }; output: { go: boolean } }
-    /** The panel's answer to a `debug.press` post. */
-    'debug.result': { input: { nonce: string; ok: boolean; detail: string }; output: { ok: true } }
   }
   interface PluginPanelEvents {
     /** The proof directory or target workspace changed: fetch state again. */
     'proofs.changed': { reason: string }
-    'debug.press': { nonce: string; control: string; proofId?: string; label?: string }
   }
 }

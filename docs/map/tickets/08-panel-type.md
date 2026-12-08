@@ -15,6 +15,4 @@ GIF from disk and answered it as base64) rendered the GIF from both a `data:` UR
 `blob:` URL; `orca plugin shot` confirmed it. Worker answers are capped at 1 MiB, so the
 panel fetches a GIF in pieces (`proofs.read`) and builds a `Blob`.
 
-Cost: `--act` refuses HTML panels, so the panel's buttons are driven in tests by
-`debug.press`: a worker handler, reachable only through `orca plugin dev request`, that asks
-the open panel to click its own control and report back.
+Use the mock Orca host for worker requests and panel view tests for display states.

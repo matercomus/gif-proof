@@ -10,7 +10,7 @@ The recording skill is a separate, opt-in installation. Invoke the clone’s CLI
 
 ## Window capture from a separate clone
 
-Window capture and the debug panel-opening hint use the identity of the copy running
+Window capture uses the identity of the copy running
 the command. Development folders use their declared legacy publisher or `local`;
 installed copies use their installed qualified key, including a fork's owner.
 Orca exposes no worker identity property, and its folder screenshot selector derives
@@ -41,7 +41,7 @@ not register, install or approve a plugin. Browser-only capture needs no overrid
 ## Release checklist for maintainers
 
 1. Merge the reviewed release when ready. From that commit, run `orca plugin test .`, `orca plugin validate .` and `orca plugin check .`. Review the license, repository contents and [listing rules](https://orca.dev/plugins/add).
-2. Confirm the repository has the `orca-plugin` topic. Tag the exact release commit with the manifest version (for example `v0.1.0` for `0.1.0`) and push the tag. A later update needs a new version and tag.
+2. Confirm the repository has the `orca-plugin` topic. Tag the exact release commit with the manifest version (for example `v0.1.1` for `0.1.1`) and push the tag. A later update needs a new version and tag.
 3. Check the [directory status](https://orca.dev/plugins/matercomus/gif-proof) after discovery runs, usually within about an hour. Address any reported exclusions. Once listed, test `orca plugin install matercomus.agent-gif-proof --catalog community` from a clean Orca profile.
 
 This is the automatic **Community · unreviewed** route. The official catalog directs third-party authors to it. `orca plugin release-entry` prints release metadata for a catalog maintainer. The public listing has no separate submission form. [Catalog contribution guide](https://github.com/stablyai/orca-plugins/blob/main/CONTRIBUTING.md) · [Catalog reference](https://github.com/stablyai/orca/blob/main/docs/reference/plugin-catalog.md)
