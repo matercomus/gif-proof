@@ -1,7 +1,5 @@
 # Storage layout
 
-Type: grilling, resolved alone
-
 ## Question
 
 Where do sessions, frames, GIFs and their metadata live, and how does the panel learn of

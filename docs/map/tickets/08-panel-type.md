@@ -1,7 +1,5 @@
 # Panel type: components or HTML
 
-Type: prototype (resolved alone with a spike)
-
 ## Question
 
 A components panel is the documented default and is testable with `orca plugin shot --act`.

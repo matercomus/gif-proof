@@ -20,6 +20,7 @@ import { parseAnnotations } from './core/annotations.ts'
 import { clockText } from './core/ffmpeg.ts'
 import { recordLoop, type RecordExit, type RecordLoopOptions } from './core/recorder.ts'
 import { findChrome } from './core/cdp.ts'
+import { defaultOrcaBin } from './core/runtime.ts'
 import { ACT_VERBS, type ActVerb, smoothRecord } from './core/smooth.ts'
 import { markRecorderStopped } from './core/proof-store.ts'
 
@@ -38,61 +39,50 @@ export type CliIo = {
 
 const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const USAGE = `orca-gif-proof: record a GIF proof of your work, a short captioned clip.
+const USAGE = `Record a browser walkthrough as a captioned GIF.
 
-Usage:
-  orca-gif-proof start   [--url <page>] [--annotations <json>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
-  orca-gif-proof act     goto <url> | click <selector> | fill <selector> <text> | type <text> | press <key>
-                         | hover <selector> | scroll <pixels|top|bottom|selector> | wait <ms>   [--json]
-  orca-gif-proof start --steps [--manual] [--video] [--interval <seconds>] [--source auto|browser|window]
-                         [--annotations <json>] [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
-  orca-gif-proof snap    [--label "<text>"] [--source auto|browser|window|file] [--file <image>]
-                         [--annotations <json>] [--worktree <sel>] [--json]
-  orca-gif-proof finish  [--max-hold <seconds>] [--no-cursor] [--max-width <px>] [--fps <n>]
-                         [--out <name.gif>] [--keep-frames] [--worktree <sel>] [--json]
-  orca-gif-proof status  [--json]      the recording session and its frames
-  orca-gif-proof list    [--json]      finished proofs, newest first
-  orca-gif-proof remove <id>           delete a proof, and the copy --out made
-  orca-gif-proof cancel
-  orca-gif-proof doctor  [--json]      check ffmpeg, Orca and video recording
-  orca-gif-proof install-skill [--scope worktree|user] [--worktree <sel>] [--json]
-  orca-gif-proof --help | --version
+  orca-gif-proof start --url <page>
+  orca-gif-proof act click "<CSS selector>"
+  orca-gif-proof snap --label "Opened the details"
+  orca-gif-proof finish --out walkthrough.gif
 
-Typical run (smooth, the default): start --url <page>, drive the page with act, snap at key
-moments, finish, and paste the Markdown line finish prints into your summary. start opens the
-page in a headless Chrome and streams it at up to 30 frames a second; each act glides a drawn
-cursor to its target, ripples on clicks, types visibly and scrolls smoothly. finish keeps the
-motion around each action in real time, cuts the waits between them, holds each snap (1.6 s)
-so its label can be read, and plays at a steady 20 fps. It needs Chrome or Chromium
-(ORCA_GIF_PROOF_CHROME names one elsewhere). Snap annotations mark that held still; start
-annotations follow their elements on every frame, and a start redaction hides its element in
-the page itself, so no frame ever holds it.
+Record
+  start [--url <page>] [--annotations <json>] [--max-seconds <n>] [--force]
+      Open a temporary Chrome or Chromium profile. With no URL, start on a blank page.
+      --force discards the current recording and its frames.
+  act goto <url> | click <selector> | hover <selector> | fill <selector> <text>
+  act type <text> | press <key> | scroll <pixels|top|bottom|selector> | wait <ms>
+      Drive the recording browser. Idle gaps between actions are trimmed at export.
+  snap [--label <text>] [--annotations <json>] [--source auto|browser|window|file] [--file <image>]
+      Hold a state with an optional caption. In stills mode, choose a source or supply a file.
+  finish [--out <name.gif>] [--max-width <px>] [--keep-frames]
+      Export a looping GIF and print its Markdown. Smooth exports default to 960 px at 20 fps.
+  status | list                 Show the active session or browse finished proofs.
+  cancel | remove <id>          Discard a session or delete a proof and its exported copy.
 
-start --steps records the Orca browser tab in stills instead, the old mode: drive it with orca
-goto / click / fill. It launches a background recorder that captures the Orca browser tab (or
-the Orca window) every --interval (0.25 s) and keeps a frame only when the picture visibly
-changed; in the browser it also follows the pointer. snap --label "<text>" adds a labelled
-frame at a moment that matters. start --manual records frames only on snap. The recorder
-stops by itself after --max-frames (600) or --max-seconds (600), and when the session is
-finished or cancelled.
+Orca stills and video
+  start --steps [--source auto|browser|window] [--interval <seconds>] [--max-frames <n>]
+                [--max-seconds <n>] [--annotations <json>] [--video] [--force]
+  start --steps --manual        Capture only when you call snap.
+      Drive the Orca tab or window while the recorder keeps changed frames.
+      --video enables desktop video on GNOME Wayland and falls back to stills if unavailable.
+  finish [--max-hold <seconds>] [--no-cursor] | finish --fps <n>
+      Adjust still-frame timing and cursor rendering, or export at a fixed frame rate.
 
---annotations accepts one JSON object or an array. On start it covers every capture. On
-snap it covers that step. Example: --annotations '{"kind":"outline","selector":"#save"}'.
-Put redactions on start for automatic sessions. Annotations require still-frame capture.
+Annotations
+  Pass one JSON object or an array to --annotations on start (whole session) or snap (one step).
+  Example: --annotations '{"kind":"outline","selector":"#save"}'
+  Kinds: highlight, outline, badge, text, redact. Set redactions at start. Video excludes annotations.
 
-start --video also records the Orca window at 30 frames a second, for animations stills
-cannot show; the tab must stay visible on screen, it works on GNOME only today, and it falls
-back to stills (saying why) when it cannot record. finish then writes <name>.mp4 beside the
-GIF and cuts the GIF from the video; --fps does not apply to a video session.
+Setup
+  doctor                        Check FFmpeg (7.0+), Chrome and optional Orca features.
+  install-skill [--scope worktree|user]
+                                Install recording instructions for your coding agent.
+  --help | --version
 
-finish plays frames in real time: each shows as long as it was on screen, at most
---max-hold (1.5 s) so waiting is cut; a label stays up until the next one; a cursor glides
-to each click and field, with a ring on clicks (--no-cursor leaves it out). The GIF is at
-most --max-width (960) px wide. --fps <n> instead shows every frame equally long, no cursor.
-
---worktree takes an Orca selector (active, current, path:<dir>, branch:<name>); without it the
-proof goes to the git worktree of the current directory. Proofs live in .orca/gif-proofs/.
-Exit codes: 0 ok, 1 failure, 2 bad usage, 3 ffmpeg missing.`
+Commands accept --json for structured output and --worktree <selector> to select an Orca
+worktree. By default, proofs live in .orca/gif-proofs/ under the current project.
+Exit codes: 0 success, 1 recording or export failure, 2 invalid input, 3 FFmpeg unavailable or too old.`
 
 type Spec = { flags: string[]; values: string[]; positional: number }
 const COMMON = { flags: ['json'], values: ['worktree'] }
@@ -226,7 +216,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
 
   try {
     const a = parse(cmd, rest)
-    const orcaBin = io.env.ORCA_CLI_COMMAND || 'orca'
+    const orcaBin = defaultOrcaBin(io.env)
     const rootFlag = a.values.get('root')
     const root = rootFlag ? path.resolve(rootFlag) : await resolveRoot({ cwd: io.cwd, worktree: a.values.get('worktree'), run: io.run, orcaBin })
     const store = createProofStore({
@@ -460,11 +450,11 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
       case 'doctor': {
         const pf = await store.preflight()
         if (!pf.ffmpeg.ok) {
-          if (!json) out(`ffmpeg: missing\norca: ${pf.orca.ok ? 'ok' : 'not answering'}`)
-          return fail('ffmpeg_missing', 'ffmpeg was not found', pf.ffmpeg.hint ?? undefined, 3)
+          if (!json) out(`ffmpeg: ${pf.ffmpeg.version ?? 'unavailable'}\norca: ${pf.orca.ok ? 'ok' : 'not answering'}`)
+          return fail('ffmpeg_missing', 'A working FFmpeg 7.0 or newer is required', pf.ffmpeg.hint ?? undefined, 3)
         }
         const lines = [
-          `ffmpeg: ${pf.ffmpeg.version ?? 'ok'}`,
+          `ffmpeg: ${pf.ffmpeg.version ?? 'ok'} (requires 7.0 or newer)`,
           `captions (drawtext): ${pf.ffmpeg.drawtext ? 'yes' : 'no, frames will have no caption bar'}`,
           `orca: ${pf.orca.ok ? 'ok' : 'not answering; use snap --file <image>'}`,
           `smooth (default): ${findChrome(io.env) ? `yes, ${findChrome(io.env)}` : 'no Chrome or Chromium found; set ORCA_GIF_PROOF_CHROME or use start --steps'}`,

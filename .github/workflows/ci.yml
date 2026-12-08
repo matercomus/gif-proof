@@ -1,0 +1,28 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: node:22-trixie
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install recording tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends ffmpeg chromium fonts-noto-cjk fontconfig
+      - name: Run CLI, renderer and panel logic tests
+        env:
+          ORCA_GIF_PROOF_TEST_CHROME: chromium
+        run: |
+          node bin/orca-gif-proof --help
+          node --test --test-concurrency=1 src/cli.test.ts src/core/*.test.ts src/panel/*.test.ts

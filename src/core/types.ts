@@ -263,7 +263,7 @@ export type ProofStoreOptions = {
   root: string
   run?: Run
   now?: () => number
-  /** Commands to call. Defaults: `ffmpeg`, `$ORCA_CLI_COMMAND` or `orca`, `git`. */
+  /** Commands to call. Orca uses its session CLI or the platform's installed command. */
   ffmpegBin?: string
   orcaBin?: string
   gitBin?: string

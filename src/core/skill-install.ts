@@ -21,7 +21,11 @@ function hasErrorCode(error: unknown, code: string): boolean {
 }
 
 function setCliPath(markdown: string, cliPath: string): string {
-  const instruction = 'Run the CLI as `' + cliPath
+  // Node also works on Windows, where an extensionless shebang is not executable.
+  const quoted = process.platform === 'win32'
+    ? "'" + cliPath.replaceAll("'", "''") + "'"
+    : "'" + cliPath.replaceAll("'", "'\\''") + "'"
+  const instruction = 'Run the CLI as `node ' + quoted
     + '`; the examples below shorten it to `orca-gif-proof`.'
   const marker = /^<!-- cli-path -->[^\r\n]*/m
   if (marker.test(markdown)) {

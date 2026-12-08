@@ -16,7 +16,7 @@ async function cli(fake: FakeOptions = {}, screencast: Partial<ScreencastFns> = 
   const io = (): Partial<CliIo> & { out: string[]; err: string[] } => {
     const out: string[] = []
     const err: string[] = []
-    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: {}, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {}, screencast: sc } }
+    return { out, err, stdout: (t) => out.push(t), stderr: (t) => err.push(t), cwd: root, env: { ORCA_CLI_COMMAND: 'orca' }, run: f.run, now: () => T0, storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {}, screencast: sc } }
   }
   const call = async (...argv: string[]) => {
     const i = io()
@@ -269,7 +269,7 @@ test('start: automatic by default, --manual, recorder options, status, record', 
     const out: string[] = []
     let clock = T0
     const r = await main(['record', '--session', id], {
-      stdout: (s) => out.push(s), stderr: () => {}, cwd: t.root, env: {}, run: t.run, now: () => T0,
+      stdout: (s) => out.push(s), stderr: () => {}, cwd: t.root, env: { ORCA_CLI_COMMAND: 'orca' }, run: t.run, now: () => T0,
       storeOptions: { spawnRecorder: () => 4242, isAlive: () => true, stopProcess: async () => {} },
       recordOptions: { now: () => clock, sleep: async (ms) => { clock += ms }, signal: new AbortController().signal, overlap: 1, pointer: null },
     })

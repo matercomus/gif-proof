@@ -5,11 +5,34 @@ import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, ProofError, proofMarkdown, realRun, resolveRoot } from './proof-store.ts'
-import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, paletteArgs, pngSize, prepareArgs } from './ffmpeg.ts'
+import { captionLeftText, clockText, finalDelayCs, gifArgs, installHint, paletteArgs, pngSize, prepareArgs, ffmpegProblem } from './ffmpeg.ts'
 import type { Proof, ProofStoreOptions } from './types.ts'
 import { fakeRun, pngBytes, shot, tempRoot, type FakeOptions } from './test-helpers.ts'
 
 const T0 = new Date(2026, 11, 4, 9, 5, 7).getTime()
+
+test('FFmpeg dependency check rejects older releases and accepts modern or development builds', () => {
+  assert.match(ffmpegProblem(0, 'ffmpeg version 6.1.1 Copyright')!, /7.0 or newer/)
+  assert.match(ffmpegProblem(0, 'ffmpeg version n5.1.6 Copyright')!, /7.0 or newer/)
+  assert.equal(ffmpegProblem(0, 'ffmpeg version 7.0 Copyright'), null)
+  assert.equal(ffmpegProblem(0, 'ffmpeg version N-123456-gabcdef Copyright'), null)
+  assert.match(ffmpegProblem(127, '')!, /not found/)
+  assert.match(ffmpegProblem(1, '')!, /could not run/)
+})
+
+test('old FFmpeg is reported by doctor and preserves the session when export is refused', async (t) => {
+  const f = await setup({ override: c => c.cmd === 'ffmpeg' && c.args[0] === '-version'
+    ? { code: 0, stdout: 'ffmpeg version 6.1.1 Copyright', stderr: '' } : undefined })
+  t.after(f.cleanup)
+  const pf = await f.store.preflight()
+  assert.equal(pf.ffmpeg.ok, false)
+  assert.equal(pf.ffmpeg.version, '6.1.1')
+  assert.match(pf.ffmpeg.hint!, /7.0 or newer/)
+  const s = await f.store.start()
+  await f.store.snap({ file: await f.png('input.png') })
+  await assert.rejects(f.store.finish(), { code: 'ffmpeg_missing', message: /7.0 or newer/ })
+  assert.equal((await f.store.active())?.id, s.id)
+})
 
 async function setup(fake: FakeOptions = {}, now = () => T0, extra: Partial<ProofStoreOptions> = {}) {
   const { root, cleanup } = await tempRoot()

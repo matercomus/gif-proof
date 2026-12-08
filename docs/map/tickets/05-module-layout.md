@@ -1,7 +1,5 @@
 # Module layout
 
-Type: grilling, resolved alone with the codebase-design skill
-
 ## Question
 
 The CLI and the worker both manage proof sessions. How is the code split so the session

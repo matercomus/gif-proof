@@ -44,6 +44,7 @@ import {
   frameName,
   gifArgs,
   installHint,
+  ffmpegProblem,
   outputSize,
   paletteArgs,
   pngSize,
@@ -76,6 +77,7 @@ import { parsePointerReply, pointerEvalArgs, thinPointer } from './pointer.ts'
 import { detectScreencast, locate, renderScreencast, startScreencast, stopScreencast, type MediaInfo, type ScreencastHandle } from './screencast.ts'
 import { cutRange, locateMoments, sentence, videoCaptions } from './video.ts'
 import { findChrome } from './cdp.ts'
+import { defaultOrcaBin } from './runtime.ts'
 import {
   act as smoothAct,
   type ActVerb,
@@ -174,10 +176,6 @@ export async function resolveRoot(opts: { cwd: string; worktree?: string; run?: 
   if (reply?.ok && typeof p === 'string' && p) return path.resolve(p)
   const why = reply?.error?.message ?? (stderrTail(res.stderr) || `exit code ${res.code}`)
   throw new ProofError('not_found', `No Orca worktree matches ${opts.worktree}: ${why}`, 'Selectors: active, current, path:<dir>, branch:<name>.')
-}
-
-function defaultOrcaBin(): string {
-  return process.env.ORCA_CLI_COMMAND || 'orca'
 }
 
 // ---------------------------------------------------------------- file helpers
@@ -740,9 +738,10 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     }
   }
 
-  async function ffmpegMissing(): Promise<boolean> {
+  async function checkFfmpeg(): Promise<void> {
     const res = await run(ffmpegBin, ['-version'], { timeoutMs: 15_000 })
-    return res.code === 127
+    const problem = ffmpegProblem(res.code, res.stdout)
+    if (problem) throw new ProofError('ffmpeg_missing', `${problem} (${ffmpegBin})`, installHint())
   }
 
   async function preflight(): Promise<Preflight> {
@@ -752,15 +751,17 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       run(orcaBin, ['status', '--json'], { timeoutMs: 15_000 }),
       sc.detect(run).catch((err: Error) => ({ ok: false as const, reason: `The video recording check failed: ${err?.message ?? err}` })),
     ])
-    const ok = ver.code === 0
-    const version = ok ? (/ffmpeg version (\S+)/.exec(ver.stdout)?.[1] ?? ver.stdout.split('\n')[0].trim()) || null : null
+    const problem = ffmpegProblem(ver.code, ver.stdout)
+    const ok = problem === null
+    const version = ver.code === 0 ? (/ffmpeg version (\S+)/.exec(ver.stdout)?.[1] ?? ver.stdout.split('\n')[0].trim()) || null : null
     const drawtext = ok && filters.code === 0 && /^\s*\S+\s+drawtext\s/m.test(filters.stdout)
     let orcaOk = false
     try {
       orcaOk = orca.code === 0 && JSON.parse(orca.stdout).ok === true
     } catch {}
     const screencast = { ok: video.ok, backend: video.ok ? video.backend : null, reason: video.reason }
-    return { screencast, ffmpeg: { ok, version, drawtext, hint: ok ? null : installHint() }, orca: { ok: orcaOk } }
+    const hint = ok ? null : version ? `${problem}. Install FFmpeg 7.0 or newer.\n${installHint()}` : installHint()
+    return { screencast, ffmpeg: { ok, version, drawtext, hint }, orca: { ok: orcaOk } }
   }
 
   /** Captures into `dest` from one concrete source. */
@@ -1330,7 +1331,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       }
       throw noFrames()
     }
-    if (await ffmpegMissing()) throw new ProofError('ffmpeg_missing', `ffmpeg (${ffmpegBin}) was not found`, installHint())
+    await checkFfmpeg()
     // A bad name or copy path is refused before anything is stopped.
     const named = await target(o.out, now())
     // Stop the recorder first, so no frame lands while the GIF is built; then read the frames.

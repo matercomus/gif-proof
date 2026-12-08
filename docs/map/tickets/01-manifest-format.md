@@ -1,7 +1,5 @@
 # Manifest format and execution profile
 
-Type: research (AFK)
-
 ## Question
 
 The brief asks for `manifestVersion: 1`. Which manifest format and execution profile does

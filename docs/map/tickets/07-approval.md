@@ -1,15 +1,3 @@
-# Approving the dev load
+# Approving a development plugin
 
-Type: task (AFK)
-
-## Question
-
-A plugin that runs code fails `orca plugin dev load` with `approval_required` until someone
-passes `--approve <fingerprint>`. May the agent approve while the owner sleeps?
-
-## Resolution
-
-Yes, for this plugin only. The owner asked for exactly this plugin, named the access it
-needs, allowed loading it in dev mode, and asked that `dev watch` report `loaded`. The agent
-passes only the fingerprint Orca prints, and the granted access is listed in the final
-report. Anything that needs a click in Orca's UI is left for the owner.
+Run `orca plugin dev load .` in an Orca IDE terminal to inspect the requested access. For trusted-worker plugins the host returns `approval_required` and an approval command containing a fingerprint. Review the checkout and the grant, then run that command if you trust the plugin. A development folder reloads as its code changes.

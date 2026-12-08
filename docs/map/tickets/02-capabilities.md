@@ -1,7 +1,5 @@
 # Capabilities
 
-Type: research (AFK)
-
 ## Question
 
 The brief asks for capabilities to run local commands, reach the worktree's files and hear

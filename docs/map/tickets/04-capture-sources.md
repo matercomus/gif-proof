@@ -1,7 +1,5 @@
 # Capture sources
 
-Type: research (AFK)
-
 ## Question
 
 Where does `snap` get a PNG from? The brief names `orca screenshot --worktree active` with
