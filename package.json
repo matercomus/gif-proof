@@ -10,7 +10,7 @@
     "orca-gif-proof": "bin/orca-gif-proof"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.18.0 <23 || >=23.6.0"
   },
   "scripts": {
     "test": "node --test --test-concurrency=1 src/cli.test.ts \"src/core/*.test.ts\" \"src/panel/*.test.ts\""

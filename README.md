@@ -8,7 +8,7 @@ Record a browser walkthrough as a captioned GIF you can drop into a pull request
 
 ## Record your first GIF
 
-Install **Git, Node.js 22.18 or newer, Chrome or Chromium, and FFmpeg 7 or newer**. The CLI runs directly from the clone. The little field guide below is included so you can record a click and its result offline. [Installation by OS](#installation-and-support)
+Install **Git, Node.js LTS 22.18 or newer, Chrome or Chromium, and FFmpeg 7 or newer**. The CLI runs directly from the clone. The little field guide below is included so you can record a click and its result offline. [Installation by OS](#installation-and-support)
 
 ```sh
 git clone https://github.com/matercomus/orca-agent-gif-proof.git
@@ -39,7 +39,7 @@ Start with [Git](https://git-scm.com/downloads) and a [current Node.js LTS](http
 | Platform | Install the recorder dependencies | Support |
 | --- | --- | --- |
 | Linux | On Debian 13, run `sudo apt install ffmpeg chromium`. On other distributions, check `ffmpeg -version` for 7.0+ and install Chrome or Chromium. [Linux builds](https://ffmpeg.org/download.html#build-linux) | Smooth CLI and Orca still capture tested on Linux. Optional desktop video requires GNOME on Wayland. |
-| macOS | Install Google Chrome in Applications and FFmpeg with [Homebrew](https://formulae.brew.sh/formula/ffmpeg). Check for the `drawtext` filter, or use a full build. | Smooth CLI and Orca panel unverified. Desktop video has no macOS backend. |
+| macOS | Install Chrome in Applications. Run `brew install ffmpeg-full`, then `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` in the recording shell. [Homebrew formula](https://formulae.brew.sh/formula/ffmpeg-full) | Smooth CLI and Orca panel unverified. Desktop video has no macOS backend. |
 | Windows | Install [Chrome](https://www.google.com/chrome/) and extract a [Windows FFmpeg build](https://ffmpeg.org/download.html#build-windows). Add its `bin` folder to PATH. Use PowerShell and the `node bin/orca-gif-proof` invocation above. | Smooth CLI and Orca panel unverified. Desktop video has no Windows backend. |
 
 Run `node bin/orca-gif-proof doctor` to check tool discovery. Set `ORCA_GIF_PROOF_CHROME` or `ORCA_GIF_PROOF_FFMPEG` to an executable path for a nonstandard installation. Standalone smooth recording works without Orca. For the gallery, Orca tab capture and worktree selectors, use Orca 1.4.248 or newer.

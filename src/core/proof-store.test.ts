@@ -622,8 +622,8 @@ test('install hints per platform: one command per line', () => {
     'sudo apt install ffmpeg',
     'export ORCA_GIF_PROOF_FFMPEG=/path/to/ffmpeg',
   ])
-  assert.equal(installHint('darwin').split('\n')[0], 'brew install ffmpeg')
-  assert.equal(installHint('win32').split('\n')[0], 'winget install ffmpeg')
+  assert.equal(installHint('darwin').split('\n')[0], 'brew install ffmpeg-full')
+  assert.equal(installHint('win32').split('\n')[0], 'winget install --id Gyan.FFmpeg --exact')
 })
 
 test('ffmpeg builders: hold the last frame, palette pass shape', () => {
