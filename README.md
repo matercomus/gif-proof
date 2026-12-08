@@ -17,7 +17,7 @@ node bin/orca-gif-proof doctor
 node bin/orca-gif-proof start --url "$(node -p "require('node:url').pathToFileURL('docs/try.html').href")"
 node bin/orca-gif-proof act click summary
 node bin/orca-gif-proof snap --label "Opened the field note"
-node bin/orca-gif-proof finish --out first-proof.gif
+node bin/orca-gif-proof finish --out ./first-proof.gif
 ```
 
 Open `first-proof.gif` in your browser. You should see the cursor glide to the question, a click ripple, then the answer held on screen with its caption. To record your own app, replace the file URL with its address and `summary` with a CSS selector. Run the CLI from the project where you want the GIF to live.

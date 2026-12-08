@@ -44,7 +44,7 @@ const USAGE = `Record a browser walkthrough as a captioned GIF.
   orca-gif-proof start --url <page>
   orca-gif-proof act click "<CSS selector>"
   orca-gif-proof snap --label "Opened the details"
-  orca-gif-proof finish --out walkthrough.gif
+  orca-gif-proof finish --out ./walkthrough.gif
 
 Record
   start [--url <page>] [--annotations <json>] [--max-seconds <n>] [--force]
@@ -56,7 +56,7 @@ Record
   snap [--label <text>] [--annotations <json>] [--source auto|browser|window|file] [--file <image>]
       Hold a state with an optional caption. In stills mode, choose a source or supply a file.
   finish [--out <name.gif>] [--max-width <px>] [--keep-frames]
-      Export a looping GIF and print its Markdown. Smooth exports default to 960 px at 20 fps.
+      Give --out a path such as ./demo.gif to copy the GIF. A bare name only names the stored proof. Smooth exports default to 960 px at 20 fps.
   status | list                 Show the active session or browse finished proofs.
   cancel | remove <id>          Discard a session or delete a proof and its exported copy.
 
@@ -456,7 +456,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const lines = [
           `ffmpeg: ${pf.ffmpeg.version ?? 'ok'} (requires 7.0 or newer)`,
           `captions (drawtext): ${pf.ffmpeg.drawtext ? 'yes' : 'no, frames will have no caption bar'}`,
-          `orca: ${pf.orca.ok ? 'ok' : 'not answering; use snap --file <image>'}`,
+          `orca: ${pf.orca.ok ? 'ok' : 'unavailable (optional for smooth recording)'}`,
           `smooth (default): ${findChrome(io.env) ? `yes, ${findChrome(io.env)}` : 'no Chrome or Chromium found; set ORCA_GIF_PROOF_CHROME or use start --steps'}`,
           `video (start --steps --video): ${pf.screencast.ok ? `yes, ${pf.screencast.backend}. ${pf.screencast.reason}` : `no, stills only. ${pf.screencast.reason}`}`,
         ]

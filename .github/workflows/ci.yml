@@ -26,3 +26,15 @@ jobs:
         run: |
           node bin/orca-gif-proof --help
           node --test --test-concurrency=1 src/cli.test.ts src/core/*.test.ts src/panel/*.test.ts
+      - name: Record the offline quick start
+        run: |
+          # Chromium runs as root in this disposable job container. Only open the bundled fixture.
+          export ORCA_GIF_PROOF_CHROME="$(mktemp)"
+          printf '%s\n' '#!/bin/sh' 'exec chromium --no-sandbox "$@"' > "$ORCA_GIF_PROOF_CHROME"
+          chmod +x "$ORCA_GIF_PROOF_CHROME"
+          node bin/orca-gif-proof doctor
+          node bin/orca-gif-proof start --url "$(node -p "require('node:url').pathToFileURL('docs/try.html').href")"
+          node bin/orca-gif-proof act click summary
+          node bin/orca-gif-proof snap --label "Opened the field note"
+          node bin/orca-gif-proof finish --out ./first-proof.gif
+          ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames first-proof.gif

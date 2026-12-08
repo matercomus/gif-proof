@@ -336,7 +336,7 @@ test('start --video: falls back with one sentence and exit 0; status and doctor 
     const f = await v.call('finish', '--fps', '2')
     assert.equal(f.code, 2, '--fps with a video session is a usage error')
     assert.match(f.err, /fps does not apply\nFinish without --fps\./)
-    assert.match((await v.call('--help')).out, /start --video also records the Orca window at 30 frames a second/)
+    assert.match((await v.call('--help')).out, /--video enables desktop video on GNOME Wayland and falls back to stills/)
   } finally {
     await v.cleanup()
   }
