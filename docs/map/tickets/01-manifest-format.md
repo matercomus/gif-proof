@@ -1,16 +1,5 @@
-# Manifest format and execution profile
+# Manifest format and plugin identity
 
-## Question
+The root manifest uses format 2, plugin API 1 and the trusted-worker execution profile. Orca loads the TypeScript worker directly. The worker serves the panel, registers palette commands and subscribes to workspace events.
 
-The brief asks for `manifestVersion: 1`. Which manifest format and execution profile does
-Orca 1.4.288 need for a panel, palette commands and a Node worker written in TypeScript?
-
-## Resolution
-
-`manifestVersion: 2`, `execution: "trusted-worker"`, `pluginApi: 1`, `engines.orca: ">=1.4.248"`.
-
-Why: `references/manifest.md` says "Use 2 for new plugins", and `.ts`/`.tsx` entries need
-`>=1.4.246`. Commands without an `action` and `contributes.events` both need `main`, which
-needs `trusted-worker`. `publisher` is left out (derived: `local` for a folder), so the
-plugin key is `local.agent-gif-proof`. The id cannot start with `orca-` (reserved), so the
-id is `agent-gif-proof` while the repo and CLI keep the `orca-` names.
+The manifest ID is `agent-gif-proof`. Orca supplies the publisher, using `local` for a development folder and the repository owner for Git installations. See the [listing guide](../../shop.md) for the public identity and release steps.
