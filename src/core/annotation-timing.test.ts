@@ -68,7 +68,7 @@ async function rig() {
         }
         return fake(cmd, args, opts)
       },
-      spawnRecorder: () => 42, isAlive: () => true, stopProcess: async () => {},
+      spawnRecorder: () => 42, isAlive: () => true, isRecorderProcess: async () => true, stopProcess: async () => {},
     })
   }
   return { root, cleanup, storeFor, setClock }

@@ -296,6 +296,34 @@ export function defaultSpawnRecorder(session: Session, root: string, pluginKey?:
   return child.pid
 }
 
+// A shared project can be recorded by another checkout, an installed panel or the legacy shim.
+async function isSessionRecorder(pid: number, sessionId: string, root: string): Promise<boolean> {
+  if (process.platform !== 'linux') return true
+  let cmdline: string
+  try {
+    cmdline = await readFile(`/proc/${pid}/cmdline`, 'utf8')
+  } catch (err) {
+    if (['ENOENT', 'ESRCH'].includes((err as NodeJS.ErrnoException).code ?? '')) return false
+    throw new ProofError('invalid', `Cannot verify recording process ${pid}: ${(err as Error).message}`)
+  }
+  const [node, launcher, command, sessionFlag, id, rootFlag, worktree, ...extra] = cmdline.split('\0')
+  const matchesRecorder = node && (node === process.execPath || ['node', 'nodejs'].includes(path.basename(node)))
+    && launcher && path.isAbsolute(launcher) && path.basename(path.dirname(launcher)) === 'bin'
+    && ['gif-proof', 'orca-gif-proof'].includes(path.basename(launcher))
+    && command === 'record' && sessionFlag === '--session' && id === sessionId
+    && rootFlag === '--root' && worktree && path.isAbsolute(worktree) && extra.length === 1 && extra[0] === ''
+  if (!matchesRecorder) return false
+  if (worktree === root) return true
+  // The recorder and the stopping client can enter the same project through different symlinks.
+  try {
+    const [recorded, current] = await Promise.all([stat(worktree, { bigint: true }), stat(root, { bigint: true })])
+    return recorded.dev === current.dev && recorded.ino === current.ino
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) return false
+    throw new ProofError('invalid', `Cannot verify recording project: ${(err as Error).message}`)
+  }
+}
+
 export function defaultIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0)
@@ -306,7 +334,12 @@ export function defaultIsAlive(pid: number): boolean {
 }
 
 /** SIGTERM, wait up to `graceMs` for the process to exit, then SIGKILL. */
-export async function defaultStopProcess(pid: number, isAlive: (pid: number) => boolean = defaultIsAlive, graceMs = 5000): Promise<void> {
+export async function defaultStopProcess(
+  pid: number,
+  isAlive: (pid: number) => boolean = defaultIsAlive,
+  graceMs = 5000,
+  stillOwned?: () => Promise<boolean>,
+): Promise<void> {
   const signal = (sig: NodeJS.Signals) => {
     try {
       process.kill(pid, sig)
@@ -317,8 +350,10 @@ export async function defaultStopProcess(pid: number, isAlive: (pid: number) => 
     while (isAlive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 50))
     return !isAlive(pid)
   }
+  if (stillOwned && !(await stillOwned())) return
   signal('SIGTERM')
   if (await waitGone(graceMs)) return
+  if (stillOwned && !(await stillOwned())) return
   signal('SIGKILL')
   await waitGone(1000)
 }
@@ -363,7 +398,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const gitBin = opts.gitBin ?? 'git'
   const pluginKey = opts.pluginKey
   const isAlive = opts.isAlive ?? defaultIsAlive
-  const stopProcess = opts.stopProcess ?? ((pid: number) => defaultStopProcess(pid, isAlive))
+  const stopProcess = opts.stopProcess ?? ((pid: number, stillOwned?: () => Promise<boolean>) => defaultStopProcess(pid, isAlive, 5000, stillOwned))
+  const isRecorderProcess = opts.isRecorderProcess ?? isSessionRecorder
   const isScreencastHelper = opts.isScreencastHelper ?? defaultIsScreencastHelper
   const spawnRecorder = opts.spawnRecorder ?? ((session: Session) => defaultSpawnRecorder(session, root, pluginKey))
   // ffprobe sits beside ffmpeg.
@@ -461,12 +497,17 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const s = id ? await readSession(id) : null
     const pid = s?.recorder?.pid
     try {
-      if (pid && pid > 0 && pid !== process.pid && isAlive(pid)) await stopProcess(pid)
+      if (id && pid && Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && isAlive(pid)) {
+        const stillOwned = () => isRecorderProcess(pid, id, root)
+        if (await stillOwned()) {
+          await stopProcess(pid, stillOwned)
+          if (s?.annotations?.some(a => a.kind === 'redact') && isAlive(pid) && await stillOwned()) {
+            throw new ProofError('invalid', 'The redacted recorder did not stop; retry after it has exited')
+          }
+        }
+      }
     } finally {
       await scrubAbandonedCaptures()
-    }
-    if (pid && pid > 0 && pid !== process.pid && isAlive(pid) && s?.annotations?.some(a => a.kind === 'redact')) {
-      throw new ProofError('invalid', 'The redacted recorder did not stop; retry after it has exited')
     }
     // The recorder closes its browser on the way out; after a hard kill it may be left over.
     const cp = s?.smooth?.chromePid

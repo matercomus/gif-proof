@@ -71,7 +71,6 @@ function state(over: Partial<PanelState> = {}): PanelState {
     active: null,
     proofs: [],
     changedAt: NOW - 30_000,
-    debug: { workspaceId: null, ffmpegBin: null, noClipboard: false, videoStandIn: false },
     recorderLimits: { maxFrames: 600, maxSeconds: 600 },
     ...over
   }
@@ -139,15 +138,13 @@ test('no workspace, and a remote one', () => {
   assert.deepEqual(remote.body.kind === 'no-workspace' && remote.body.title, 'Box is on another machine')
 })
 
-test('idle: empty or a gallery, with header and pin', () => {
+test('idle: empty or a gallery, with a header', () => {
   const v = viewOf(state(), NOW)
   assert.equal(v.record.kind, 'idle')
   assert.equal(v.body.kind, 'empty')
   assert.equal(v.header?.updated, 'Updated just now')
-  assert.equal(v.header?.pinned, false)
-  const g = viewOf(state({ proofs: [proof(), proof({ id: 'p2' })], debug: { workspaceId: 'x', ffmpegBin: null, noClipboard: false, videoStandIn: false } }), NOW)
+  const g = viewOf(state({ proofs: [proof(), proof({ id: 'p2' })] }), NOW)
   assert.deepEqual(g.body, { kind: 'gallery', count: '2 proofs' })
-  assert.equal(g.header?.pinned, true)
 })
 
 test('ffmpeg missing wins over everything in the record area', () => {

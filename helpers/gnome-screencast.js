@@ -303,11 +303,12 @@ async function startWindow() {
     'queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 leaky=downstream',
     enc.chain(fps),
     'matroskamux',
-    `filesink buffer-mode=unbuffered location="${used.replace(/["\\]/g, '\\$&')}"`,
+    'filesink name=output buffer-mode=unbuffered',
   ].join(' ! ')
   let pipeline
   try {
     pipeline = G.parse_launch(desc)
+    pipeline.get_by_name('output').set_property('location', used)
   } catch (e) {
     stopSession()
     fail(`GStreamer pipeline failed: ${e.message}`)

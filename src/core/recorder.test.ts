@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, defaultIsAlive, defaultStopProcess, ProofError } from './proof-store.ts'
 import { POINTER_EVERY_MS, recordLoop, stopReason, type RecordSettings } from './recorder.ts'
@@ -35,6 +35,7 @@ async function setup(fake: FakeOptions = {}) {
       return pid
     },
     isAlive: (pid) => alive.has(pid),
+    isRecorderProcess: async () => true,
     stopProcess: async (pid) => {
       // What the recorder would see: is its session's folder still there when it is stopped?
       const id = JSON.parse(await readFile(path.join(root, '.gif-proofs/active.json'), 'utf8').catch(() => '{}')).sessionId
@@ -208,7 +209,7 @@ test('finish picks up the frame the recorder wrote while it was being stopped', 
     await t.store.start({ auto: true })
     await t.store.autoSnap()
     picture = 100
-    const store2 = createProofStore({ root: t.root, run: t.run, now: () => T0, isAlive: () => true, stopProcess: async () => {
+    const store2 = createProofStore({ root: t.root, run: t.run, now: () => T0, isAlive: () => true, isRecorderProcess: async () => true, stopProcess: async () => {
       await t.store.autoSnap() // the recorder finishes its tick, then exits
     } })
     const p = await store2.finish()
@@ -607,6 +608,54 @@ test('pollPointer drains through orca eval, thins, and stores; every failure is 
   } finally {
     await cleanup()
   }
+})
+
+test('Linux recorder shutdown checks the live CLI, command, session and project before signalling', { skip: process.platform !== 'linux' }, async t => {
+  const { root, cleanup } = await tempRoot()
+  t.after(cleanup)
+  const bin = path.join(root, 'test checkout', 'bin')
+  await mkdir(bin, { recursive: true })
+  for (const name of ['gif-proof', 'orca-gif-proof', 'other']) {
+    await writeFile(path.join(bin, name), 'setInterval(() => {}, 1000)')
+  }
+  const alias = path.join(root, 'project-link')
+  await symlink(root, alias)
+  for (const [launcher, command, wrongSession, recorderRoot, expectStop] of [
+    ['gif-proof', 'record', false, root, true],
+    ['orca-gif-proof', 'record', false, root, true],
+    ['gif-proof', 'record', false, alias, true],
+    ['other', 'record', false, root, false],
+    ['gif-proof', 'other', false, root, false],
+    ['gif-proof', 'record', true, root, false],
+    ['gif-proof', 'record', false, root + '-other', false],
+  ] as const) {
+    const store = createProofStore({
+      root: recorderRoot === alias ? alias : root, run: fakeRun().run,
+      spawnRecorder: session => {
+        const child = spawn(process.execPath, [
+          path.join(bin, launcher), command, '--session', wrongSession ? session.id + '-other' : session.id,
+          '--root', recorderRoot,
+        ], { stdio: 'ignore' })
+        t.after(() => { child.kill() })
+        return child.pid!
+      },
+    })
+    const session = await store.start({ auto: true })
+    await createProofStore({ root, run: fakeRun().run }).cancel()
+    assert.equal(defaultIsAlive(session.recorder!.pid), !expectStop, `${launcher} ${command} ${recorderRoot}`)
+  }
+})
+
+test('recorder shutdown rechecks ownership before escalating after the grace period', { skip: process.platform === 'win32' }, async t => {
+  const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.send('ready'); setInterval(() => {}, 1000)"], {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  })
+  t.after(() => { child.kill('SIGKILL') })
+  await new Promise(resolve => child.once('message', resolve))
+  let checks = 0
+  await defaultStopProcess(child.pid!, defaultIsAlive, 25, async () => ++checks === 1)
+  assert.equal(checks, 2)
+  assert.ok(defaultIsAlive(child.pid!))
 })
 
 test('default isAlive and stopProcess on a real child process', async () => {

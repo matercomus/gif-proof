@@ -2,14 +2,13 @@
 // clipboard and the folder watcher. src/worker.ts wires the real ones; tests pass fakes.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, watch as fsWatch, writeFileSync, type FSWatcher } from 'node:fs'
+import { existsSync, readdirSync, statSync, watch as fsWatch, type FSWatcher } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions } from './core/types.ts'
-import { resolvePluginKey } from './core/plugin-identity.ts'
 import { resolveProofDir } from './core/storage.ts'
 import { DEFAULT_PROOF_DIR, LEGACY_PROOF_DIR } from './core/proof-paths.ts'
-import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
+import type { PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
 
 /** What src/core/proof-store.ts exports, as far as the worker uses it. */
 export type StoreModule = {
@@ -31,8 +30,6 @@ export type WorkerDeps = {
   watch?: Watch | null
   debounceMs?: number
   now?: () => number
-  /** Where `debug.config` overrides persist across worker restarts; null/absent: memory only. */
-  configFile?: string | null
   /** `orca` CLI the store captures with; null: the store's default. Default: `findOrcaCli()`. */
   orcaBin?: string | null
 }
@@ -41,7 +38,6 @@ export type WorkerDeps = {
 export const CHUNK_BYTES = 512 * 1024
 const PREFLIGHT_TTL_MS = 60_000
 const PREFLIGHT_TTL_MISSING_MS = 5_000
-const PRESS_TIMEOUT_MS = 25_000
 /** Passed to every automatic start, so what the panel promises is what the recorder does. */
 export const RECORDER_LIMITS: RecorderLimits = { maxFrames: 600, maxSeconds: 600 }
 const STORE_CODES = new Set([
@@ -130,69 +126,26 @@ export function createWorker(deps: WorkerDeps) {
   let storeModule: Promise<StoreModule> | null = null
   const stores = new Map<string, Promise<ProofStore>>()
   const preflights = new Map<string, { at: number; value: Promise<Preflight> }>()
-  const debug: DebugConfig = { ffmpegBin: null, workspaceId: null, noClipboard: false, videoStandIn: false }
-  // Dev only: a save in the plugin folder restarts the worker, so the overrides outlive it in a file.
-  if (deps.configFile) {
-    try {
-      const saved = JSON.parse(readFileSync(deps.configFile, 'utf8')) as Partial<DebugConfig>
-      if (typeof saved.ffmpegBin === 'string') debug.ffmpegBin = saved.ffmpegBin
-      if (typeof saved.workspaceId === 'string') debug.workspaceId = saved.workspaceId
-      if (saved.noClipboard === true) debug.noClipboard = true
-      if (saved.videoStandIn === true) debug.videoStandIn = true
-    } catch {
-      // no saved overrides
-    }
-  }
-  function saveDebug(): void {
-    if (!deps.configFile) return
-    try {
-      if (!debug.ffmpegBin && !debug.workspaceId && !debug.noClipboard && !debug.videoStandIn) rmSync(deps.configFile, { force: true })
-      else {
-        mkdirSync(dirname(deps.configFile), { recursive: true })
-        writeFileSync(deps.configFile, JSON.stringify(debug, null, 2))
-      }
-    } catch (err) {
-      orca?.log(`saving debug.config failed: ${messageOf(err)}`)
-    }
-  }
   let changedAt = now()
   const watchers = new Map<string, { recursive: boolean; identity: string; close(): void }>()
   let watchedRoot: string | null = null
   let watchedStoreDir: string | null = null
   let postTimer: ReturnType<typeof setTimeout> | null = null
   let pendingReason = ''
-  type Press = { claimedBy: string | null; claims: number; resolve: (r: { ok: boolean; detail: string }) => void }
-  const presses = new Map<string, Press>()
-
   // ----- workspace resolution ---------------------------------------------------------------
 
   async function resolveTarget(workspaceId?: string | null): Promise<Target> {
     const host = orca!.host
     const { workspaces } = await host.call('workspace.list')
     let id = workspaceId ?? null
-    let source: 'input' | 'pin' | 'focus' = 'input'
-    if (!id && debug.workspaceId) {
-      // Development stand-ins for states the owner's machine cannot show without moving focus.
-      if (debug.workspaceId === 'debug:none') return { ws: null, unavailable: { reason: 'none' } }
-      if (debug.workspaceId === 'debug:remote')
-        return { ws: null, unavailable: { reason: 'remote', name: 'api-server', hostId: 'ssh:build-box' } }
-      id = debug.workspaceId
-      source = 'pin'
-    }
     if (!id) {
-      source = 'focus'
       const ctx = await host.call('workspace.readContext')
       id = ctx?.workspaceId ?? null
     }
     if (!id) return { ws: null, unavailable: { reason: 'none' } }
     const row = workspaces.find((w) => w.id === id)
     if (!row) {
-      if (source === 'input') throw panelError('unknown_workspace', `No workspace has the id ${id}.`)
-      if (source === 'pin')
-        throw panelError(
-          'unknown_workspace',
-          `The pinned workspace ${id} no longer exists. Clear it with debug.config {"workspaceId": null}.`
-        )
+      if (workspaceId) throw panelError('unknown_workspace', `No workspace has the id ${id}.`)
       return { ws: null, unavailable: { reason: 'none' } }
     }
     if (row.hostId !== null && row.hostId !== 'local')
@@ -223,17 +176,12 @@ export function createWorker(deps: WorkerDeps) {
     return storeModule
   }
 
-  function storeKey(root: string): string {
-    return `${resolveProofDir(root)}\u0000${debug.ffmpegBin ?? ''}`
-  }
-
   function storeFor(root: string): Promise<ProofStore> {
-    const key = storeKey(root)
+    const key = resolveProofDir(root)
     let store = stores.get(key)
     if (!store) {
       store = loadModule().then((mod) => {
         const opts: ProofStoreOptions = { root }
-        if (debug.ffmpegBin) opts.ffmpegBin = debug.ffmpegBin
         if (orcaBin) opts.orcaBin = orcaBin
         return mod.createProofStore(opts)
       })
@@ -244,7 +192,7 @@ export function createWorker(deps: WorkerDeps) {
   }
 
   function preflightFor(root: string, store: ProofStore): Promise<Preflight> {
-    const key = storeKey(root)
+    const key = resolveProofDir(root)
     const cached = preflights.get(key)
     if (cached) {
       return cached.value.then((p) => {
@@ -271,25 +219,9 @@ export function createWorker(deps: WorkerDeps) {
     return `![${alt}](${proof.embedPath})`
   }
 
-  /** Fields a store from before video may leave out, as null; plus the dev stand-in (`videoStandIn`). */
-  function proofOf(p: Proof): Proof {
-    let video = p.video ?? null
-    if (!video && debug.videoStandIn) {
-      const mp4 = p.path.replace(/\.gif$/, '.mp4')
-      try {
-        const st = statSync(mp4)
-        if (mp4 !== p.path && st.isFile())
-          video = { path: mp4, bytes: st.size, fps: 30, durationMs: p.durationMs, width: p.width, height: p.height }
-      } catch {
-        // no MP4 beside the GIF
-      }
-    }
-    return { ...p, video }
-  }
-
+  /** Older stores may omit video fields. */
   function preflightOf(p: Preflight): Preflight {
     const screencast = p.screencast ?? { ok: false, backend: null, reason: 'This proof store cannot record video.' }
-    if (debug.videoStandIn && !screencast.ok) return { ...p, screencast: { ok: true, backend: 'stand-in', reason: 'debug.config videoStandIn' } }
     return { ...p, screencast }
   }
 
@@ -302,14 +234,14 @@ export function createWorker(deps: WorkerDeps) {
         active: null,
         proofs: [],
         changedAt,
-        debug: { ...debug },
+
         recorderLimits: { ...RECORDER_LIMITS }
       }
     const root = target.ws.path
     const store = await storeFor(root)
-    if (fresh) preflights.delete(storeKey(root))
+    if (fresh) preflights.delete(resolveProofDir(root))
     const [preflight, active, list] = await Promise.all([preflightFor(root, store), store.active(), store.list()])
-    const proofs: ProofCard[] = await Promise.all(list.map(async (p) => ({ ...proofOf(p), markdown: await markdownFor(p) })))
+    const proofs: ProofCard[] = await Promise.all(list.map(async (p) => ({ ...p, video: p.video ?? null, markdown: await markdownFor(p) })))
     return {
       workspace: target.ws,
       unavailable: null,
@@ -317,7 +249,7 @@ export function createWorker(deps: WorkerDeps) {
       active: active ? { ...active, video: active.video ?? null } : null,
       proofs,
       changedAt,
-      debug: { ...debug },
+
       recorderLimits: { ...RECORDER_LIMITS }
     }
   }
@@ -327,7 +259,7 @@ export function createWorker(deps: WorkerDeps) {
     const store = await storeFor(ws.path)
     const proof = (await store.list()).find((p) => p.id === id)
     if (!proof) throw panelError('not_found', `No proof named ${id} in ${ws.name}; it may have been deleted.`)
-    return proofOf(proof)
+    return proof
   }
 
   // ----- change notifications ---------------------------------------------------------------
@@ -587,92 +519,8 @@ export function createWorker(deps: WorkerDeps) {
       'proofs.copy',
       guard(async (input: { text: string }) => {
         if (typeof input?.text !== 'string') throw panelError('invalid', 'Nothing to copy.')
-        const tool = debug.noClipboard ? null : await copyText(input.text)
+        const tool = await copyText(input.text)
         return { copied: tool !== null, tool }
-      })
-    )
-
-    panels.handle(
-      'debug.config',
-      guard(async (input: Partial<DebugConfig> | null) => {
-        if (input && 'ffmpegBin' in input) {
-          const v = input.ffmpegBin
-          if (v !== null && v !== undefined && typeof v !== 'string') throw panelError('invalid', 'ffmpegBin must be a string or null.')
-          debug.ffmpegBin = v ? v : null
-        }
-        if (input && 'workspaceId' in input) {
-          const v = input.workspaceId
-          if (v && v !== 'debug:none' && v !== 'debug:remote') {
-            const { workspaces } = await api.host.call('workspace.list')
-            if (!workspaces.some((w) => w.id === v)) throw panelError('unknown_workspace', `No workspace has the id ${v}.`)
-          }
-          debug.workspaceId = v ? v : null
-        }
-        if (input && 'noClipboard' in input) debug.noClipboard = input.noClipboard === true
-        if (input && 'videoStandIn' in input) debug.videoStandIn = input.videoStandIn === true
-        saveDebug()
-        stores.clear()
-        preflights.clear()
-        await rearm()
-        notifyNow('debug.config')
-        return { ...debug }
-      })
-    )
-
-    panels.handle(
-      'debug.press',
-      guard(async (input: { control: string; proofId?: string; label?: string; timeoutMs?: number }) => {
-        if (typeof input?.control !== 'string' || !input.control) throw panelError('invalid', 'control is required.')
-        const pluginKey = await resolvePluginKey()
-        const nonce = `${now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-        const payload = {
-          nonce,
-          control: input.control,
-          ...(input.proofId ? { proofId: input.proofId } : {}),
-          ...(typeof input.label === 'string' ? { label: input.label } : {})
-        }
-        const timeoutMs = Math.min(Math.max(input.timeoutMs ?? PRESS_TIMEOUT_MS, 100), 110_000)
-        const press: Press = { claimedBy: null, claims: 0, resolve: () => {} }
-        const answer = new Promise<{ ok: boolean; detail: string }>((resolve) => {
-          press.resolve = resolve
-          setTimeout(() => {
-            if (!presses.has(nonce)) return
-            presses.delete(nonce)
-            resolve({
-              ok: false,
-              detail: press.claimedBy
-                ? `A panel took the press but did not report back within ${timeoutMs} ms.`
-                : `no_panel: No GIF Proofs panel answered within ${timeoutMs} ms. Open it with: orca plugin open ${pluginKey} --panel gif-proofs`
-            })
-          }, timeoutMs)
-        })
-        presses.set(nonce, press)
-        // Every open panel hears it; the first to claim it clicks, so a press acts exactly once.
-        panels.post('debug.press', payload)
-        const result = await answer
-        return { ...result, panels: press.claims }
-      })
-    )
-
-    panels.handle('debug.claim', async (input, ctx) => {
-      const nonce = (input as { nonce?: unknown } | null)?.nonce
-      const press = typeof nonce === 'string' ? presses.get(nonce) : undefined
-      if (!press) return { go: false }
-      press.claims++
-      if (press.claimedBy) return { go: false }
-      press.claimedBy = ctx.panel.id
-      return { go: true }
-    })
-
-    panels.handle(
-      'debug.result',
-      guard(async (input: { nonce: string; ok: boolean; detail: string }) => {
-        const press = presses.get(input?.nonce)
-        if (press) {
-          presses.delete(input.nonce)
-          press.resolve({ ok: !!input.ok, detail: String(input.detail ?? '') })
-        }
-        return { ok: true as const }
       })
     )
 
@@ -695,8 +543,6 @@ export function createWorker(deps: WorkerDeps) {
     watchedRoot = null
     if (postTimer) clearTimeout(postTimer)
     postTimer = null
-    for (const press of presses.values()) press.resolve({ ok: false, detail: 'The worker stopped.' })
-    presses.clear()
     orca = null
   }
 
