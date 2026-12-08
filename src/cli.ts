@@ -19,6 +19,9 @@ import {
 import { parseAnnotations } from './core/annotations.ts'
 import { clockText } from './core/ffmpeg.ts'
 import { recordLoop, type RecordExit, type RecordLoopOptions } from './core/recorder.ts'
+import { findChrome } from './core/cdp.ts'
+import { ACT_VERBS, type ActVerb, smoothRecord } from './core/smooth.ts'
+import { markRecorderStopped } from './core/proof-store.ts'
 
 export type CliIo = {
   stdout: (text: string) => void
@@ -38,7 +41,10 @@ const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const USAGE = `orca-gif-proof: record a GIF proof of your work, a short captioned clip.
 
 Usage:
-  orca-gif-proof start   [--manual] [--video] [--interval <seconds>] [--source auto|browser|window]
+  orca-gif-proof start   [--url <page>] [--annotations <json>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
+  orca-gif-proof act     goto <url> | click <selector> | fill <selector> <text> | type <text> | press <key>
+                         | hover <selector> | scroll <pixels|top|bottom|selector> | wait <ms>   [--json]
+  orca-gif-proof start --steps [--manual] [--video] [--interval <seconds>] [--source auto|browser|window]
                          [--annotations <json>] [--max-frames <n>] [--max-seconds <n>] [--worktree <sel>] [--force] [--json]
   orca-gif-proof snap    [--label "<text>"] [--source auto|browser|window|file] [--file <image>]
                          [--annotations <json>] [--worktree <sel>] [--json]
@@ -52,8 +58,18 @@ Usage:
   orca-gif-proof install-skill [--scope worktree|user] [--worktree <sel>] [--json]
   orca-gif-proof --help | --version
 
-Typical run: start, do your work, finish, and paste the Markdown line finish prints into
-your summary. start launches a background recorder that captures the Orca browser tab (or
+Typical run (smooth, the default): start --url <page>, drive the page with act, snap at key
+moments, finish, and paste the Markdown line finish prints into your summary. start opens the
+page in a headless Chrome and streams it at up to 30 frames a second; each act glides a drawn
+cursor to its target, ripples on clicks, types visibly and scrolls smoothly. finish keeps the
+motion around each action in real time, cuts the waits between them, holds each snap (1.6 s)
+so its label can be read, and plays at a steady 20 fps. It needs Chrome or Chromium
+(ORCA_GIF_PROOF_CHROME names one elsewhere). Snap annotations mark that held still; start
+annotations follow their elements on every frame, and a start redaction hides its element in
+the page itself, so no frame ever holds it.
+
+start --steps records the Orca browser tab in stills instead, the old mode: drive it with orca
+goto / click / fill. It launches a background recorder that captures the Orca browser tab (or
 the Orca window) every --interval (0.25 s) and keeps a frame only when the picture visibly
 changed; in the browser it also follows the pointer. snap --label "<text>" adds a labelled
 frame at a moment that matters. start --manual records frames only on snap. The recorder
@@ -81,7 +97,8 @@ Exit codes: 0 ok, 1 failure, 2 bad usage, 3 ffmpeg missing.`
 type Spec = { flags: string[]; values: string[]; positional: number }
 const COMMON = { flags: ['json'], values: ['worktree'] }
 const SPECS: Record<string, Spec> = {
-  start: { flags: ['force', 'manual', 'video'], values: ['annotations', 'interval', 'source', 'max-frames', 'max-seconds'], positional: 0 },
+  start: { flags: ['force', 'manual', 'video', 'steps'], values: ['annotations', 'interval', 'source', 'max-frames', 'max-seconds', 'url'], positional: 0 },
+  act: { flags: [], values: [], positional: -1 },
   record: { flags: [], values: ['session', 'root'], positional: 0 },
   snap: { flags: [], values: ['annotations', 'label', 'source', 'file'], positional: 0 },
   finish: { flags: ['keep-frames', 'no-cursor'], values: ['fps', 'out', 'max-hold', 'max-width'], positional: 0 },
@@ -126,6 +143,7 @@ function parse(cmd: string, args: string[]): Parsed {
       positional.push(a)
     }
   }
+  if (spec.positional < 0) return { flags, values, positional }
   if (positional.length > spec.positional) throw new UsageError(`Unexpected argument for ${cmd}: ${positional[spec.positional]}`)
   if (positional.length < spec.positional) throw new UsageError(`${cmd} needs an id`)
   return { flags, values, positional }
@@ -252,6 +270,20 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const maxFrames = num('max-frames', 1, true)
         const maxSeconds = num('max-seconds', 1)
         const video = a.flags.has('video')
+        const url = a.values.get('url')
+        // Smooth is the default; any stills option, or --steps, picks the old mode.
+        const steps = a.flags.has('steps') || manual || video || source !== undefined || interval !== undefined || maxFrames !== undefined
+        if (steps && url !== undefined) throw new UsageError('--url opens the smooth recording browser; --steps, --manual, --video, --source, --interval and --max-frames record the Orca tab')
+        if (!steps) {
+          const s = await store.start({ annotations, force: a.flags.has('force'), auto: true, maxSeconds, smooth: { url: url ?? null } })
+          return ok(
+            s,
+            `Recording ${s.id} in ${root}: smooth video of ${url ?? 'a blank page'} in a headless Chrome, up to 30 frames a second.\n` +
+              `Drive it with orca-gif-proof act (goto, click, fill, type, press, hover, scroll, wait); each action shows a gliding cursor.\n` +
+              `At a key moment, orca-gif-proof snap --label "<what it shows>" holds that picture with its caption.\n` +
+              `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
+          )
+        }
         if (manual && (video || source || interval !== undefined || maxFrames !== undefined || maxSeconds !== undefined)) {
           throw new UsageError('--manual takes no recorder options (--video, --interval, --source, --max-frames, --max-seconds)')
         }
@@ -280,6 +312,12 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
             `Just do your work. At a key moment, orca-gif-proof snap --label "<what it shows>" adds a labelled frame.\n` +
             `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
         )
+      }
+      case 'act': {
+        const [verb, ...args] = a.positional
+        if (!verb || !ACT_VERBS.includes(verb as ActVerb)) throw new UsageError(`act needs one of: ${ACT_VERBS.join(', ')}`)
+        const r = await store.act(verb as ActVerb, args)
+        return ok(r, `${verb} done in ${(r.ms / 1000).toFixed(1)} s${r.url ? ` (${r.url})` : ''}.`)
       }
       case 'snap': {
         const source = a.values.get('source')
@@ -330,7 +368,9 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const s = await store.active()
         if (!s) return ok(null, 'No session is recording.\nStart one: orca-gif-proof start')
         const lines = s.frames.map(frameLine)
-        const rec = s.recorder
+        const rec = s.recorder && s.captureMode === 'smooth'
+          ? `Smooth recorder running (pid ${s.recorder.pid}, browser ${s.smooth?.port ? `on port ${s.smooth.port}` : 'starting'}); drive it with orca-gif-proof act.`
+          : s.recorder
           ? `Recorder running (pid ${s.recorder.pid}, every ${s.recorder.intervalMs / 1000} s, ${s.recorder.source}).`
           : s.recorderStopped
             ? `Recorder stopped: ${s.recorderStopped.reason}`
@@ -361,6 +401,35 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         if (own) {
           process.on('SIGTERM', stop)
           process.on('SIGINT', stop)
+        }
+        if (stored.captureMode === 'smooth') {
+          try {
+            const chrome = findChrome(io.env)
+            if (!chrome) throw new Error('No Chrome or Chromium was found')
+            const exit = await smoothRecord({
+              sdir: path.join(store.dir, sessionId),
+              chrome,
+              url: stored.smooth?.url ?? null,
+              annotations: stored.annotations ?? [],
+              viewport: stored.smooth?.viewport,
+              maxSeconds: settings.maxSeconds,
+              signal: ctrl.signal,
+              ready: (info) => store.smoothReady(sessionId, info),
+              stillActive: async () => JSON.parse(await readFile(path.join(store.dir, 'active.json'), 'utf8').catch(() => '{}')).sessionId === sessionId,
+            })
+            if (exit.reason === 'max_seconds' || exit.reason === 'browser_closed') {
+              await markRecorderStopped(store.dir, sessionId, exit.reason === 'max_seconds' ? 'max_seconds' : 'capture_failed', exit.reason === 'max_seconds' ? `It reached its time limit of ${settings.maxSeconds} seconds.` : 'The recording browser closed.', io.now())
+            }
+            return ok(exit, `Recorder stopped (${exit.reason}) after ${exit.frames} frames.`)
+          } catch (e) {
+            await markRecorderStopped(store.dir, sessionId, 'capture_failed', `The recording browser failed: ${(e as Error).message}`, io.now()).catch(() => {})
+            throw e
+          } finally {
+            if (own) {
+              process.off('SIGTERM', stop)
+              process.off('SIGINT', stop)
+            }
+          }
         }
         let exit: RecordExit
         try {
@@ -398,7 +467,8 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           `ffmpeg: ${pf.ffmpeg.version ?? 'ok'}`,
           `captions (drawtext): ${pf.ffmpeg.drawtext ? 'yes' : 'no, frames will have no caption bar'}`,
           `orca: ${pf.orca.ok ? 'ok' : 'not answering; use snap --file <image>'}`,
-          `video (start --video): ${pf.screencast.ok ? `yes, ${pf.screencast.backend}. ${pf.screencast.reason}` : `no, stills only. ${pf.screencast.reason}`}`,
+          `smooth (default): ${findChrome(io.env) ? `yes, ${findChrome(io.env)}` : 'no Chrome or Chromium found; set ORCA_GIF_PROOF_CHROME or use start --steps'}`,
+          `video (start --steps --video): ${pf.screencast.ok ? `yes, ${pf.screencast.backend}. ${pf.screencast.reason}` : `no, stills only. ${pf.screencast.reason}`}`,
         ]
         return ok(pf, lines.join('\n'))
       }

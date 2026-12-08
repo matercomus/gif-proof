@@ -72,14 +72,14 @@ test('annotation policy is validated before a recorder starts or an existing ses
   const t = await cli()
   try {
     const mask = JSON.stringify({ kind: 'redact', box: { x: 1, y: 1, width: 20, height: 20 } })
-    const { body } = await t.json('start', '--annotations', mask)
+    const { body } = await t.json('start', '--steps', '--annotations', mask)
     assert.equal(body.result.recorder.source, 'browser')
     for (const opts of [
       ['--annotations', mask, '--video'],
       ['--annotations', '{'],
       ['--annotations', mask, '--annotations', mask],
       ['--annotations', '{"kind":"redact","selector":"input"}', '--source', 'window'],
-    ]) assert.equal((await t.call('start', '--force', ...opts)).code, 2)
+    ]) assert.equal((await t.call('start', '--steps', '--force', ...opts)).code, 2)
     assert.equal((await t.json('status')).body.result.id, body.result.id)
     assert.equal((await t.call('snap', '--annotations', mask)).code, 2)
     assert.equal((await t.call('snap', '--source', 'window')).code, 2)
@@ -94,12 +94,12 @@ test('annotation policy is validated before a recorder starts or an existing ses
 test('start, snap, status, finish, list, remove with --json shapes', async () => {
   const t = await cli()
   try {
-    const s = await t.json('start')
+    const s = await t.json('start', '--steps')
     assert.equal(s.code, 0)
     assert.equal(s.body.ok, true)
     assert.equal(s.body.result.worktree, t.root)
 
-    const again = await t.json('start')
+    const again = await t.json('start', '--steps')
     assert.equal(again.code, 1)
     assert.deepEqual(Object.keys(again.body.error).sort(), ['code', 'hint', 'message'])
     assert.equal(again.body.error.code, 'session_active')
@@ -137,7 +137,7 @@ test('start, snap, status, finish, list, remove with --json shapes', async () =>
 test('human output says what to do next', async () => {
   const t = await cli()
   try {
-    const started = await t.call('start')
+    const started = await t.call('start', '--steps')
     assert.match(started.out, /capturing every 0\.25 s/)
     assert.match(started.out, /Just do your work/)
     assert.match(started.out, /snap --label/)
@@ -160,7 +160,7 @@ test('human output says what to do next', async () => {
 test('finish warnings go to stderr in human mode', async () => {
   const t = await cli({ noDrawtext: true })
   try {
-    await t.call('start')
+    await t.call('start', '--steps')
     await writeFile(path.join(t.root, 'a.png'), pngBytes(640, 480))
     assert.equal((await t.call('snap', '--file', 'a.png')).err, '')
     const r = await t.call('finish')
@@ -191,7 +191,7 @@ test('doctor: exit 3 with the install hint when ffmpeg is missing', async () => 
 test('finish exits 3 when ffmpeg is missing', async () => {
   const t = await cli({ noFfmpeg: true })
   try {
-    await t.call('start')
+    await t.call('start', '--steps')
     await writeFile(path.join(t.root, 'a.png'), pngBytes(640, 480))
     await t.call('snap', '--file', 'a.png')
     const r = await t.json('finish')
@@ -219,7 +219,7 @@ test('--worktree resolves through orca worktree show', async () => {
     const other = await tempRoot()
     const t2 = await cli({ worktreeShow: other.root })
     try {
-      const s = await t2.json('start', '--worktree', 'branch:feature')
+      const s = await t2.json('start', '--steps', '--worktree', 'branch:feature')
       assert.equal(s.body.result.worktree, other.root)
       assert.deepEqual(t2.of('orca')[0].args, ['worktree', 'show', '--worktree', 'branch:feature', '--json'])
       const bad = await t.json('status', '--worktree', 'branch:nope')
@@ -253,8 +253,11 @@ test('start: automatic by default, --manual, recorder options, status, record', 
     assert.match(st.out, /0 frames\. Recorder running \(pid 4242, every 0\.5 s, browser\)\./)
 
     for (const bad of [['--interval', '0.05'], ['--interval', 'x'], ['--max-frames', '0'], ['--max-frames', '1.5'], ['--max-seconds', '-1'], ['--source', 'camera'], ['--manual', '--interval', '2']]) {
-      assert.equal((await t.call('start', '--force', ...bad)).code, 2, bad.join(' '))
+      assert.equal((await t.call('start', '--steps', '--force', ...bad)).code, 2, bad.join(' '))
     }
+    // --url opens a page in the smooth recorder, which stills mode does not run.
+    assert.equal((await t.call('start', '--steps', '--force', '--url', 'http://localhost:3000')).code, 2)
+    assert.equal((await t.call('start', '--force', '--manual', '--url', 'http://localhost:3000')).code, 2)
 
     const manual = await t.call('start', '--force', '--manual')
     assert.equal(manual.code, 0)
@@ -262,7 +265,7 @@ test('start: automatic by default, --manual, recorder options, status, record', 
     assert.match((await t.call('status')).out, /No recorder: frames only on snap\./)
 
     // The hidden record command runs the loop with injected timing until a limit.
-    const id = (await t.json('start', '--force', '--max-seconds', '3')).body.result.id
+    const id = (await t.json('start', '--steps', '--force', '--max-seconds', '3')).body.result.id
     const out: string[] = []
     let clock = T0
     const r = await main(['record', '--session', id], {
@@ -313,7 +316,7 @@ test('start --video: falls back with one sentence and exit 0; status and doctor 
     const st = await t.call('status')
     assert.match(st.out, / No video: No screen recorder here\./)
     const d = await t.call('doctor')
-    assert.match(d.out, /video \(start --video\): no, stills only\. No screen recorder here\./)
+    assert.match(d.out, /video \(start --steps --video\): no, stills only\. No screen recorder here\./)
     assert.deepEqual((await t.json('doctor')).body.result.screencast, { ok: false, backend: null, reason: 'No screen recorder here.' })
     const m = await t.call('start', '--manual', '--video', '--force')
     assert.equal(m.code, 2)
