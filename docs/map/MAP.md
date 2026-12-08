@@ -56,3 +56,7 @@ Orca shows them for the focused worktree. Proven by a GIF the plugin recorded of
   browser tab inside the recording, and `finish` cuts an MP4 and a GIF from it. GNOME on
   Wayland only; it falls back to still frames when the tab is not on screen. Orca's own
   browser recorder is not reachable from a plugin.
+- [Smooth recording](tickets/13-smooth-recording.md): the default `start --url` streams its
+  own headless Chrome at about 30 frames a second, agents drive it with `act` (eased cursor,
+  click ripple, smooth scroll), and `finish` encodes a 20 fps GIF. `start --steps` keeps the
+  stills recorder.

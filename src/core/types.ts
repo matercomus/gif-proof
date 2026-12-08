@@ -57,7 +57,12 @@ export type Recorder = {
 export type Session = {
   /** Applied to automatic and explicit captures before the frames enter the timeline. */
   annotations?: Annotation[]
-  captureMode?: 'automatic' | 'video'
+  captureMode?: 'automatic' | 'video' | 'smooth'
+  /**
+   * Smooth sessions only (the default): the headless browser the recorder runs and streams.
+   * `port` and `chromePid` are null until the browser answers.
+   */
+  smooth?: SmoothState
   annotationSource?: 'browser' | 'window'
   id: string
   startedAt: number
@@ -96,6 +101,13 @@ export type VideoRecording = {
   log: string
   /** The scale the start check found the page at in the recording, a hint for `finish`. */
   scale: number | null
+}
+export type SmoothState = {
+  /** The page opened at start, or null for a blank page. */
+  url: string | null
+  viewport: { width: number; height: number }
+  port: number | null
+  chromePid: number | null
 }
 export type RecorderStopCode = 'max_frames' | 'max_seconds' | 'capture_failed' | 'stopped'
 export type PointerEvent = {
@@ -196,6 +208,12 @@ export type StartOptions = {
    * says why in `Session.videoUnavailable`; it never fails the start. Default false.
    */
   video?: boolean
+  /**
+   * Smooth recording (the CLI's default): a headless browser streamed at up to 30 frames a
+   * second, driven with `act`. Needs `auto`. `url` is opened first. When no Chrome is found,
+   * start fails with `invalid` and says so.
+   */
+  smooth?: { url?: string | null }
   /** Recorder settings. Defaults: 250 ms (minimum 100), `auto`, 600 frames, 600 s. */
   intervalMs?: number
   source?: CaptureSource

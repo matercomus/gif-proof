@@ -6,25 +6,35 @@ description: Records a captioned GIF proof of visible work in Orca with the orca
 
 # GIF proof
 
-A **proof** is a short captioned GIF of your work: the state before you act, each action, and the result. The user watches it in Orca's GIF Proofs panel instead of re-running your work, so each frame must show what its label claims.
+A **proof** is a short captioned GIF of your work that plays like a screen recording: the cursor glides to each target, clicks ripple, text types in, pages scroll and transitions animate. The user watches it in Orca's GIF Proofs panel instead of re-running your work, so it must show what its captions claim.
 
-## Steps
+## Steps (smooth, the default)
 
-1. **Start.** Run `orca-gif-proof start`. It returns at once and a recorder keeps running in the background: it captures a frame every time the picture changes, so you take no screenshots yourself. Done when it prints a session id. `session_active` means an earlier session still records: `finish` it when it is yours, otherwise `start --force` replaces it.
-2. **Do the work on screen.** Drive the page with `orca goto`, `orca click` and `orca fill` as usual, and let each result appear (`orca wait` or a fresh `orca snapshot`) before the next action, so the recorder sees it. At a moment the claim rests on, name it: `orca-gif-proof snap --label "Dashboard loaded"` adds a frame with that caption, a short past-tense step.
-   Done when `orca-gif-proof status` lists frames for the starting state, each action and the final result.
-3. **Finish.** Run `orca-gif-proof finish`. It stops the recorder and builds the GIF. Done when it prints the GIF path and a Markdown embed line. Exit code 3 means ffmpeg is missing: relay the install hint it prints to the user and let them install it. The frames stay on disk, so `finish` works once ffmpeg is there.
-4. **Attach.** Put the GIF path and the embed line in your summary. The path is local to this worktree: say so, because GitHub renders the image only once the GIF is committed or uploaded. For a pull request, `finish --out docs/proofs/<name>.gif` also copies the GIF to that tracked path and points the embed at it.
+1. **Start.** Run `orca-gif-proof start --url <page>`, for example `--url http://localhost:3000/sign-in`. It opens the page in a headless Chrome and records it at up to 30 frames a second. Done when it prints a session id. `session_active` means an earlier session still records: `finish` it when it is yours, otherwise add `--force`.
+2. **Drive the page with `act`.** Use these commands instead of `orca goto`, `click` and `fill`, because the recording browser is separate from Orca's tab:
+   - `orca-gif-proof act goto <url>`
+   - `orca-gif-proof act click "<selector>"` and `act hover "<selector>"`
+   - `orca-gif-proof act fill "<selector>" "<text>"`, `act type "<text>"`, `act press Enter`
+   - `orca-gif-proof act scroll <pixels|top|bottom|"<selector>">`
+   - `orca-gif-proof act wait <ms>`, to let an animation or a request finish on camera
+
+   Selectors are CSS. An element off screen is scrolled into view first. Each `act` returns once the result has painted.
+3. **Hold key states.** After an action whose result is part of the claim, run `orca-gif-proof snap --label "Signed in: dashboard loaded"`. Write the label as a short past-tense step. The GIF holds that picture for 1.6 s with its caption.
+   Done when you have one snap for the starting state, one per result that matters, and one for the final state.
+4. **Finish.** Run `orca-gif-proof finish`. Done when it prints the GIF path, its length, size, and a Markdown embed line. The motion around each action plays in real time, the waits between your commands are cut, and the GIF plays at 20 fps, 960 px wide. Aim for 15 to 30 s; a proof of that length is usually 2 to 5 MB. Exit code 3 means ffmpeg is missing: relay the install hint it prints to the user and let them install it.
+5. **Attach.** Put the GIF path and the embed line in your summary. The path is local to this worktree, so say that GitHub renders the image only once the GIF is committed or uploaded. For a pull request, `finish --out docs/proofs/<name>.gif` also copies the GIF to that tracked path and points the embed at it.
+
+Smooth mode needs Google Chrome or Chromium. `orca-gif-proof doctor` says which one it uses; `ORCA_GIF_PROOF_CHROME=/path/to/chrome` picks another. When none is found, `start` says so: use stills mode (below).
 
 ## Annotate a step
 
-Always redact real personal or bank data, including names, emails and account details. Set the mask before the first capture. Use selectors for moving elements or a box for a fixed region. Cover every place the data appears, including duplicated fields. Keep labels and overlay text free of private values.
+Always redact real personal or bank data, including names, emails and account details. Set redactions on `start`, so every frame is covered from the first. A start redaction with a selector hides the element in the page itself (its pixels are never captured) and draws a mosaic over it that follows it as the page moves. Cover every place the data appears, including duplicated fields and toasts. Keep labels and overlay text free of private values.
 
 ```sh
-orca-gif-proof start --annotations '{"kind":"redact","selector":"#account-details"}'
+orca-gif-proof start --url http://localhost:3000 --annotations '{"kind":"redact","selector":"#account-details"}'
+orca-gif-proof snap --label "1. Reviewed total" --annotations '[{"kind":"outline","selector":"#total"},{"kind":"badge","selector":"#total","step":1}]'
 orca-gif-proof snap --annotations '{"kind":"highlight","selector":"#total"}'
 orca-gif-proof snap --annotations '{"kind":"highlight","selector":"#review","style":"spotlight"}'
-orca-gif-proof snap --label "1. Reviewed total" --annotations '[{"kind":"outline","selector":"#total"},{"kind":"badge","selector":"#total","step":1}]'
 orca-gif-proof snap --annotations '{"kind":"text","position":"top-right","text":"已保存 · Saved"}'
 orca-gif-proof finish
 ```
@@ -32,32 +42,32 @@ orca-gif-proof finish
 - **Highlight** a word or field with a translucent yellow marker. Set `color` to a hex value such as `"#8ce8af"` for another ink. To draw a stroke over successive snaps, increase `progress` from 0 to 1 (full by default). Use `"style":"spotlight"` to dim the surroundings.
 - **Outline** the exact bounds of a change. **Badge** its element with the same step number as the caption.
 - **Text** explains a result inside the frame. Use a short line, choose any of the four corners, and optionally anchor it to a selector or box. Install a Noto Sans CJK font for Chinese, Japanese or Korean text.
-- **Redact** replaces pixels with an opaque mosaic. Inspect each exported frame before sharing a proof containing sensitive data.
+- **Redact** covers content with an opaque mosaic. Inspect the GIF before sharing a proof containing sensitive data.
 
-On `start`, annotations apply to every automatic and explicit capture. On `snap`, they apply to that single captured step. For hand-paced steps, use `start --manual`. Automatic redaction must be set on `start`. Annotated proofs use still captures and support the usual cursor animation in automatic sessions. For browser selectors, keep each target visible and let layout settle before snapping. A failed selector capture discards the frame. For redaction inside a modal or a tiny field, use a box on a manual snap and recheck its position after each layout change.
-
-For a fixed area on a screenshot, replace `"selector":"#total"` with `"box":{"x":24,"y":80,"width":200,"height":46}`. Coordinates are pixels from the top left of the original capture, before GIF resizing. Selectors work in the browser tab. File and window captures take boxes. A box masks the saved proof frame after capture. Treat the original screenshot as sensitive, including any source image you supply with `--file`.
+On `snap`, annotations mark that held still; the element must be visible, so `act scroll` to it first. On `start`, they stay on every frame and follow their elements. For a fixed area, replace `"selector":"#total"` with `"box":{"x":24,"y":80,"width":200,"height":46}`: pixels from the top left of the 1280x800 viewport.
 
 ## Example
 
-A fix to the sign-in redirect, proved in the worktree's Orca browser tab:
+A fix to the sign-in redirect:
 
 ```sh
-orca-gif-proof start
-orca goto --url http://localhost:3000/sign-in
-orca fill --element @e2 --value "demo@example.com"
-orca click --element @e3
-orca wait --text "Dashboard"
+orca-gif-proof start --url http://localhost:3000/sign-in
+orca-gif-proof snap --label "Signed out"
+orca-gif-proof act fill "#email" "demo@example.com"
+orca-gif-proof act fill "#password" "demo-password"
+orca-gif-proof act click "button[type=submit]"
+orca-gif-proof act wait 800
 orca-gif-proof snap --label "Signed in: dashboard loaded"
 orca-gif-proof finish
 ```
 
-## What a frame captures
+## Stills mode (`start --steps`)
 
-- By default, the worktree's active Orca browser tab. With no tab open, the Orca window.
-- `start --source window`: record the Orca window, for a terminal run or Orca's own UI.
-- `start --video`: also record real video at 30 frames a second. Use it when the claim is about motion: an animation, a transition, a hover or scroll effect. It records the Orca window, so it works only while the tab is visible on screen; when it is not, `start` says so and the proof is built from still frames.
-- `start --manual`: no recorder; frames only when you run `snap`.
-- `snap --file <image>`: add an image you made another way.
+Use it only when the proof must show Orca's own browser tab, Orca's window or a terminal, or when no Chrome is installed. It captures a still whenever the picture changes, so it plays like a slideshow.
+
+- `orca-gif-proof start --steps`, then drive the tab with `orca goto`, `orca click` and `orca fill`, and `snap --label` at key moments; `finish` as above.
+- `--source window` records the Orca window. `--manual` records only on `snap`. `snap --file <image>` adds an image you made another way.
+- `--video` also records the Orca window as real video, GNOME on Wayland only, with the tab visible on screen.
+- Annotations work the same; set redactions on `start`.
 
 `orca-gif-proof --help` lists every command and option; each takes `--json`.

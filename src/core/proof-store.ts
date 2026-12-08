@@ -34,7 +34,10 @@ import type {
   VideoRecording,
 } from './types.ts'
 import {
+  BAR_COLOR,
+  captionLayout,
   captionLeftText,
+  TEXT_COLOR,
   clockText,
   drawtextHint,
   finalDelayCs,
@@ -72,6 +75,22 @@ import { cursorHeight, cursorSprite, ringSprites } from './sprites.ts'
 import { parsePointerReply, pointerEvalArgs, thinPointer } from './pointer.ts'
 import { detectScreencast, locate, renderScreencast, startScreencast, stopScreencast, type MediaInfo, type ScreencastHandle } from './screencast.ts'
 import { cutRange, locateMoments, sentence, videoCaptions } from './video.ts'
+import { findChrome } from './cdp.ts'
+import {
+  act as smoothAct,
+  type ActVerb,
+  boxFilters,
+  type Hold,
+  readSmoothLogs,
+  SMOOTH_FPS,
+  SMOOTH_VIEWPORT,
+  smoothConcat,
+  smoothFilter,
+  smoothGifArgs,
+  smoothPlan,
+  smoothStill,
+  smoothVerifyRedaction,
+} from './smooth.ts'
 
 /** GitHub refuses images above this size in Markdown, so `finish` warns past it. */
 export const GIF_WARN_BYTES = 10 * 1024 * 1024
@@ -91,6 +110,10 @@ export type RecorderStore = ProofStore & {
   pollPointer(sessionId: string): Promise<number>
   /** Stops the session's screen recording, keeping the file; for a recorder that stopped by itself. Never throws. */
   stopVideo(sessionId: string): Promise<void>
+  /** Smooth sessions: the recorder reports the browser it launched. */
+  smoothReady(sessionId: string, info: { port: number; pid: number }): Promise<void>
+  /** Smooth sessions: one visible action in the recording browser. */
+  act(verb: ActVerb, args: string[]): Promise<{ verb: ActVerb; ms: number; url: string }>
 }
 
 export class ProofError extends Error {
@@ -446,6 +469,20 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     if (pid && pid > 0 && pid !== process.pid && isAlive(pid) && s?.annotations?.some(a => a.kind === 'redact')) {
       throw new ProofError('invalid', 'The redacted recorder did not stop; retry after it has exited')
     }
+    // The recorder closes its browser on the way out; after a hard kill it may be left over.
+    const cp = s?.smooth?.chromePid
+    if (cp && cp > 0 && cp !== process.pid && isAlive(cp) && (await isSmoothChrome(cp, s!.id))) {
+      try {
+        process.kill(cp, 'SIGKILL')
+      } catch {}
+    }
+  }
+
+  /** Whether `pid` is this session's headless Chrome (its profile lives in the session folder). */
+  async function isSmoothChrome(pid: number, sessionId: string): Promise<boolean> {
+    if (process.platform !== 'linux') return true
+    const cmd = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')
+    return cmd.includes('--remote-debugging-port') && cmd.includes(sessionId)
   }
 
   /** The screen recording's handle, for `screencast.ts`. */
@@ -508,11 +545,20 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   async function start(o: StartOptions = {}): Promise<Session> {
     if (o.video && !o.auto) throw new ProofError('invalid', 'Video recording needs the automatic recorder, not a manual session')
+    const smooth = o.smooth ?? null
+    if (smooth) {
+      if (!o.auto) throw new ProofError('invalid', 'Smooth recording needs the recorder, not a manual session')
+      if (o.video) throw new ProofError('invalid', 'Smooth recording already records motion; leave out --video')
+      if (o.source && o.source !== 'auto' && o.source !== 'browser') throw new ProofError('invalid', 'Smooth recording records its own browser; --source does not apply')
+      if (!findChrome()) {
+        throw new ProofError('invalid', 'Smooth recording needs Google Chrome or Chromium, and none was found', 'Install one, set ORCA_GIF_PROOF_CHROME to its path, or record the Orca tab in stills with `start --steps`.')
+      }
+    }
     const annotations = o.annotations && parseAnnotations(o.annotations)
     if (annotations && o.video) throw new ProofError('invalid', 'Annotations require still-frame capture. Start without --video.')
     if (o.source === 'window' && annotations?.some(a => a.selector)) throw new ProofError('invalid', 'Selector annotations require a browser tab')
     const annotatedSource = o.source === 'window' ? 'window' : 'browser'
-    const settings = o.auto ? recorderSettings(annotations ? { ...o, source: annotatedSource } : o) : null
+    const settings = o.auto ? recorderSettings(annotations || smooth ? { ...o, source: smooth ? 'browser' : annotatedSource } : o) : null
     const current = await active()
     if (current && !o.force) {
       throw new ProofError(
@@ -532,7 +578,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       startedAt,
       worktree: root,
       branch: await branch(),
-      ...(o.auto && { captureMode: o.video ? 'video' as const : 'automatic' as const }),
+      ...(o.auto && { captureMode: smooth ? 'smooth' as const : o.video ? 'video' as const : 'automatic' as const }),
+      ...(smooth && { smooth: { url: smooth.url ?? null, viewport: { ...SMOOTH_VIEWPORT }, port: null, chromePid: null } }),
       ...(annotations && { annotations, annotationSource: annotatedSource }),
       frames: [],
       recorder: null,
@@ -556,6 +603,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     let updated = await updateSession(session.id, (s) => {
       s.recorder = { pid, startedAt, ...settings }
     })
+    if (smooth) return live(await waitSmooth(session.id, pid))
     if (o.video) {
       const v = await startVideo(session.id, settings)
       updated =
@@ -605,6 +653,90 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       for (const name of await readdir(sdir).catch(() => [] as string[])) {
         if (/^confirm-[0-9a-f]+\.png$/.test(name)) await rm(path.join(sdir, name), { force: true })
       }
+    }
+  }
+
+  /**
+   * Waits until the smooth recorder's browser answers (and the start page has loaded), then
+   * checks that source-level redaction holds. On failure the session is dropped and start fails.
+   */
+  async function waitSmooth(id: string, pid: number): Promise<Session> {
+    const end = now() + 45_000
+    let why = 'The recording browser did not start in time.'
+    for (;;) {
+      const s = await readSession(id)
+      if (s?.smooth?.port) {
+        if (s.annotations?.some((a) => a.kind === 'redact' && a.selector)) {
+          const ok = await smoothVerifyRedaction(s.smooth.port).catch(() => false)
+          if (!ok) {
+            why = 'The redaction could not be confirmed on the page, so nothing was recorded.'
+            break
+          }
+        }
+        return s
+      }
+      if (s?.recorderStopped) {
+        why = s.recorderStopped.reason
+        break
+      }
+      if (!isAlive(pid)) {
+        why = 'The recorder exited before its browser started.'
+        break
+      }
+      if (now() >= end) break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    await stopRecorder(id).catch(() => {})
+    await dropActive(id)
+    throw new ProofError('capture_failed', why, 'Check the URL loads in Chrome, or record the Orca tab in stills with `start --steps`.')
+  }
+
+  async function smoothReady(sessionId: string, info: { port: number; pid: number }): Promise<void> {
+    await updateSession(sessionId, (s) => {
+      if (s.smooth) {
+        s.smooth.port = info.port
+        s.smooth.chromePid = info.pid
+      }
+    })
+  }
+
+  async function act(verb: ActVerb, args: string[]) {
+    const s = await active()
+    if (!s) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start --url <page>`.')
+    if (s.captureMode !== 'smooth') {
+      throw new ProofError('invalid', 'act drives the smooth recording browser, and this session records the Orca tab in stills', 'Drive it with orca goto, click and fill, or start a smooth session (the default).')
+    }
+    if (!s.recorder || !s.smooth?.port) throw new ProofError('capture_failed', 'The recording browser is not running', 'Run `orca-gif-proof status`; start again if the recorder stopped.')
+    try {
+      return await smoothAct({ sdir: sessionDir(s.id), port: s.smooth.port, annotations: s.annotations ?? [], verb, args })
+    } catch (err) {
+      throw new ProofError('capture_failed', `act ${verb} failed: ${(err as Error).message}`)
+    }
+  }
+
+  /** A snap in a smooth session: a still of the recording browser, held in the GIF with its label. */
+  async function smoothSnap(session: Session, label: string | null, step: Annotation[]): Promise<SnapResult> {
+    const port = session.smooth?.port
+    if (!port || !session.recorder) throw new ProofError('capture_failed', 'The recording browser is not running', 'Run `orca-gif-proof status`; start again if the recorder stopped.')
+    const scratch = await captureScratch()
+    const tmp = path.join(scratch, 'capture.png')
+    try {
+      return await withCapturePending(session.id, tmp, async () => {
+        let still: Awaited<ReturnType<typeof smoothStill>>
+        try {
+          still = await smoothStill(port, step)
+        } catch (err) {
+          throw new ProofError('capture_failed', `No still captured: ${(err as Error).message}`)
+        }
+        const at = now()
+        await writeFile(tmp, still.png, { mode: 0o600 })
+        // Selector marks from start are drawn by the page; box redactions are painted here too.
+        const marks = [...still.resolved, ...(session.annotations ?? []).filter((a) => a.kind === 'redact' && a.box)]
+        if (marks.length) await renderAnnotations({ run, root, orcaBin, ffmpegBin, pluginKey }, tmp, marks, { discardSource: true })
+        return await keep(session.id, tmp, { at, label, source: 'browser', auto: false, sig: null, page: null })
+      })
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
     }
   }
 
@@ -877,6 +1009,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       session = await start()
     }
     const step = o.annotations ? parseAnnotations(o.annotations) : []
+    if (session.captureMode === 'smooth') {
+      if (file || (source !== 'auto' && source !== 'browser')) throw new ProofError('invalid', 'A smooth session snaps its own browser; --source and --file do not apply', 'Record stills with `start --steps` to add images.')
+      if (step.some((a) => a.kind === 'redact')) throw new ProofError('invalid', 'Set redactions on start so every frame is protected')
+      return smoothSnap(session, label, step)
+    }
     if (step.length && (session.captureMode === 'video' || session.video)) throw new ProofError('invalid', 'Annotations require still-frame capture')
     if (step.some(a => a.kind === 'redact') && (session.captureMode === 'automatic' || session.recorder || session.recorderStopped)) {
       throw new ProofError('invalid', 'Set automatic redactions on start so every capture is protected')
@@ -1184,7 +1321,9 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     if (opt.fps !== null && before.video) {
       throw new ProofError('invalid', 'This session records video, which keeps its own timing, so fps does not apply', 'Finish without --fps.')
     }
-    if (before.frames.length === 0) {
+    const smooth = before.captureMode === 'smooth'
+    if (opt.fps !== null && smooth) throw new ProofError('invalid', 'A smooth session plays at its own steady rate, so fps does not apply', 'Finish without --fps.')
+    if (before.frames.length === 0 && !smooth) {
       // Nothing is stopped: a running recorder (and video) keeps going until a frame lands.
       if (before.recorder) {
         throw new ProofError('no_frames', 'The session has no frames yet; the recorder is still running', 'Wait until the picture changes, or capture one with `orca-gif-proof snap --label "..."`, then finish again.')
@@ -1198,7 +1337,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     await stopRecorder(before.id)
     const session = await readSession(before.id)
     if (!session) throw new ProofError('no_session', 'The session ended before it could be finished')
-    if (session.frames.length === 0) throw noFrames()
+    if (session.frames.length === 0 && !smooth) throw noFrames()
     const video = session.video
     const proof = await build(session, video)
     // Only a finished proof lets the raw recording go; after a failure it stays for a retry.
@@ -1209,10 +1348,13 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       const sdir = sessionDir(session.id)
       const warnings: string[] = []
       const frames = [...session.frames].sort((a, b) => a.at - b.at || a.file.localeCompare(b.file))
-      const first = pngSize(await readFile(path.join(sdir, frames[0].file)).catch(() => new Uint8Array()))
-      if (!first) throw new ProofError('encode_failed', `The first frame (${frames[0].file}) is missing or not a PNG`)
-      const size = outputSize(first, opt.maxWidth)
       const real = opt.fps === null
+      let size = { width: 0, height: 0 }
+      if (!smooth) {
+        const first = pngSize(await readFile(path.join(sdir, frames[0].file)).catch(() => new Uint8Array()))
+        if (!first) throw new ProofError('encode_failed', `The first frame (${frames[0].file}) is missing or not a PNG`)
+        size = outputSize(first, opt.maxWidth)
+      }
 
       const cut = video ? await cutVideo(video, frames, sdir, opt.maxWidth) : null
       if (cut && !cut.ok) warnings.push(`Video was dropped, so the GIF is built from the stills: ${cut.reason}.`)
@@ -1228,7 +1370,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       let height: number
       let frameCount = frames.length
       let fps = opt.fps ?? 0
-      if (cut?.ok) {
+      if (smooth) {
+        const r = await smoothGif(session, frames, sdir, partial, warnings)
+        durationMs = r.durationMs
+        width = r.width
+        height = r.height
+        frameCount = r.frameCount
+        fps = SMOOTH_FPS
+      } else if (cut?.ok) {
         await rename(cut.gif.path, partial)
         await rename(cut.mp4.path, partialMp4)
         durationMs = cut.gif.durationMs
@@ -1313,6 +1462,61 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
         )
       }
       return warnings.length ? { ...proof, warnings } : proof
+    }
+
+    /**
+     * The GIF from the smooth stream: resampled to SMOOTH_FPS, idle waits cut, each snap held
+     * with its label. Written to `partial`.
+     */
+    async function smoothGif(session: Session, snaps: Frame[], sdir: string, partial: string, warnings: string[]) {
+      const vp = session.smooth?.viewport ?? SMOOTH_VIEWPORT
+      const { frames: raw, actions } = await readSmoothLogs(sdir)
+      if (!raw.length && !snaps.length) {
+        throw new ProofError('no_frames', 'The recording browser sent no frames', 'Drive the page with `orca-gif-proof act ...` before finishing.')
+      }
+      // Stills join the stream as JPEGs of the stream's size: the concat demuxer needs one format.
+      const holds: Hold[] = []
+      for (const f of snaps) {
+        const file = f.file.replace(/\.png$/, '.hold.jpg')
+        const res = await run(ffmpegBin, ['-hide_banner', '-loglevel', 'error', '-y', '-i', f.file, '-vf', `scale=${vp.width}:${vp.height},format=yuvj420p`, '-q:v', '2', '-frames:v', '1', '-update', '1', file], { cwd: sdir, timeoutMs: 60_000 })
+        if (res.code !== 0) throw new ProofError('encode_failed', `ffmpeg could not prepare ${f.file}: ${stderrTail(res.stderr) || `exit code ${res.code}`}`)
+        holds.push({ t: f.at, file, label: f.label })
+      }
+      const plan = smoothPlan({ frames: raw, actions, holds, startedAt: session.startedAt, endedAt: now() })
+      await writeFile(path.join(sdir, 'smooth.ffconcat'), smoothConcat(plan))
+      const out = outputSize(vp, opt.maxWidth)
+      const width = out.width - (out.width % 2)
+      const height = out.height - (out.height % 2)
+      const layout = captionLayout(width)
+      const fonts: Awaited<ReturnType<typeof prepareDrawtextFont>>[] = []
+      const encode = async (captions: boolean) => {
+        const caps = captions && plan.labels.length ? [] as { file: string; from: number; to: number; fontOption?: string }[] : null
+        if (caps) {
+          for (const [i, l] of plan.labels.entries()) {
+            const file = `smooth-label-${i + 1}.txt`
+            const text = captionLeftText(null, l.text, width)
+            await writeFile(path.join(sdir, file), text)
+            const font = await prepareDrawtextFont(run, sdir, text)
+            fonts.push(font)
+            caps.push({ file, from: l.from, to: l.to, fontOption: font.option })
+          }
+        }
+        const script = smoothFilter({ fps: SMOOTH_FPS, width, height, captions: caps, layout, barColor: BAR_COLOR, textColor: TEXT_COLOR, boxes: boxFilters(session.annotations ?? []) })
+        await writeFile(path.join(sdir, 'smooth.filter'), script)
+        const res = await run(ffmpegBin, smoothGifArgs({ list: 'smooth.ffconcat', script: 'smooth.filter', output: partial }), { cwd: sdir, timeoutMs: 600_000 })
+        return { res, bar: caps ? layout.bar : 0 }
+      }
+      try {
+        let r = await encode(true)
+        if (r.res.code !== 0 && /drawtext/i.test(r.res.stderr) && /(no such filter|not found|unknown filter)/i.test(r.res.stderr)) {
+          warnings.push(drawtextHint())
+          r = await encode(false)
+        }
+        if (r.res.code !== 0) throw new ProofError('encode_failed', `ffmpeg could not build the GIF: ${stderrTail(r.res.stderr) || `exit code ${r.res.code}`}`)
+        return { durationMs: plan.totalMs, width, height: height + r.bar, frameCount: Math.round(plan.totalMs / plan.tickMs) }
+      } finally {
+        for (const f of fonts) await f.cleanup?.()
+      }
     }
 
     /** The GIF from the still frames, written to `partial`, as before video existed. */
@@ -1450,5 +1654,5 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     await rm(side, { force: true })
   }
 
-  return { root, dir, preflight, start, snap, autoSnap, pollPointer, stopVideo, finish, cancel, active, list, remove }
+  return { root, dir, preflight, start, snap, autoSnap, pollPointer, stopVideo, smoothReady, act, finish, cancel, active, list, remove }
 }
