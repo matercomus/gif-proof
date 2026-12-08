@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wat
 import { open, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions } from './core/types.ts'
+import { resolvePluginKey } from './core/plugin-identity.ts'
 import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
 
 /** What src/core/proof-store.ts exports, as far as the worker uses it. */
@@ -593,6 +594,7 @@ export function createWorker(deps: WorkerDeps) {
       'debug.press',
       guard(async (input: { control: string; proofId?: string; label?: string; timeoutMs?: number }) => {
         if (typeof input?.control !== 'string' || !input.control) throw panelError('invalid', 'control is required.')
+        const pluginKey = await resolvePluginKey()
         const nonce = `${now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
         const payload = {
           nonce,
@@ -611,7 +613,7 @@ export function createWorker(deps: WorkerDeps) {
               ok: false,
               detail: press.claimedBy
                 ? `A panel took the press but did not report back within ${timeoutMs} ms.`
-                : `no_panel: No GIF Proofs panel answered within ${timeoutMs} ms. Open it with: orca plugin open local.agent-gif-proof --panel gif-proofs`
+                : `no_panel: No GIF Proofs panel answered within ${timeoutMs} ms. Open it with: orca plugin open ${pluginKey} --panel gif-proofs`
             })
           }, timeoutMs)
         })

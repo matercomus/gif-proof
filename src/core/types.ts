@@ -267,7 +267,7 @@ export type ProofStoreOptions = {
   ffmpegBin?: string
   orcaBin?: string
   gitBin?: string
-  /** Plugin key `window` captures shoot through. Default `local.agent-gif-proof`. */
+  /** Override the window capture plugin key; defaults to this installation's identity. */
   pluginKey?: string
   /**
    * Starts the detached recorder process for a session and answers its pid. Default: spawns

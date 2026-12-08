@@ -360,7 +360,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const ffmpegBin = opts.ffmpegBin ?? (process.env.ORCA_GIF_PROOF_FFMPEG || 'ffmpeg')
   const orcaBin = opts.orcaBin ?? defaultOrcaBin()
   const gitBin = opts.gitBin ?? 'git'
-  const pluginKey = opts.pluginKey ?? 'local.agent-gif-proof'
+  const pluginKey = opts.pluginKey
   const isAlive = opts.isAlive ?? defaultIsAlive
   const stopProcess = opts.stopProcess ?? ((pid: number) => defaultStopProcess(pid, isAlive))
   const isScreencastHelper = opts.isScreencastHelper ?? defaultIsScreencastHelper

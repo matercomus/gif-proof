@@ -4,6 +4,8 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions, Session, StartOptions } from './core/types.ts'
 import type { PanelState } from './protocol.ts'
 import { CHUNK_BYTES, createWorker, RECORDER_LIMITS, type StoreModule } from './worker-app.ts'
@@ -161,7 +163,7 @@ afterEach(async () => {
   rmSync(other, { recursive: true, force: true })
 })
 
-async function setup(opts: { copied?: string | null; focused?: string | null } = {}) {
+async function setup(opts: { copied?: string | null; focused?: string | null; workerFactory?: typeof createWorker } = {}) {
   root = mkdtempSync(join(tmpdir(), 'gif-proof-ws-'))
   other = mkdtempSync(join(tmpdir(), 'gif-proof-other-'))
   mkdirSync(join(root, '.orca', 'gif-proofs'), { recursive: true })
@@ -183,7 +185,7 @@ async function setup(opts: { copied?: string | null; focused?: string | null } =
   })
   const fake = fakeStore()
   const copies: string[] = []
-  const app = createWorker({
+  const app = (opts.workerFactory ?? createWorker)({
     loadStore: async () => fake.module,
     watch: null,
     debounceMs: 0,
@@ -524,7 +526,30 @@ test('debug.press with no panel times out with no_panel', async () => {
   const out = (await worker.request('debug.press', { control: 'record', timeoutMs: 100 })) as { ok: boolean; detail: string }
   assert.equal(out.ok, false)
   assert.match(out.detail, /^no_panel: /)
+  assert.match(out.detail, /orca plugin open local\.agent-gif-proof --panel gif-proofs$/)
 })
+
+for (const pluginKey of ['matercomus.agent-gif-proof', 'fork-owner.agent-gif-proof']) {
+  test(`debug.press open hint names this installed plugin: ${pluginKey}`, async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'gif-proof-identity-'))
+    try {
+      const pluginDir = join(fixture, 'plugins', pluginKey, 'a'.repeat(64))
+      await mkdir(join(pluginDir, 'src/core'), { recursive: true })
+      await writeFile(join(fixture, 'package.json'), '{"type":"module"}')
+      await writeFile(join(pluginDir, 'orca-plugin.json'), '{"id":"agent-gif-proof"}')
+      for (const file of ['worker-app.ts', 'core/plugin-identity.ts']) {
+        await cp(fileURLToPath(new URL(file, import.meta.url)), join(pluginDir, 'src', file))
+      }
+      const relocated = await import(pathToFileURL(join(pluginDir, 'src/worker-app.ts')).href)
+      const { worker } = await setup({ workerFactory: relocated.createWorker })
+      const out = await worker.request('debug.press', { control: 'record', timeoutMs: 100 }) as { ok: boolean; detail: string }
+      assert.equal(out.ok, false)
+      assert.equal(out.detail, `no_panel: No GIF Proofs panel answered within 100 ms. Open it with: orca plugin open ${pluginKey} --panel gif-proofs`)
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+}
 
 test('missing video fields read as null; debug videoStandIn gives a proof its MP4 and offers video', async () => {
   const { worker, fake } = await setup()
