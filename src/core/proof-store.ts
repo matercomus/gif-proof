@@ -307,11 +307,21 @@ async function isSessionRecorder(pid: number, sessionId: string, root: string): 
     throw new ProofError('invalid', `Cannot verify recording process ${pid}: ${(err as Error).message}`)
   }
   const [node, launcher, command, sessionFlag, id, rootFlag, worktree, ...extra] = cmdline.split('\0')
-  return Boolean(node && (node === process.execPath || ['node', 'nodejs'].includes(path.basename(node)))
+  const matchesRecorder = node && (node === process.execPath || ['node', 'nodejs'].includes(path.basename(node)))
     && launcher && path.isAbsolute(launcher) && path.basename(path.dirname(launcher)) === 'bin'
     && ['gif-proof', 'orca-gif-proof'].includes(path.basename(launcher))
     && command === 'record' && sessionFlag === '--session' && id === sessionId
-    && rootFlag === '--root' && worktree === root && extra.length === 1 && extra[0] === '')
+    && rootFlag === '--root' && worktree && path.isAbsolute(worktree) && extra.length === 1 && extra[0] === ''
+  if (!matchesRecorder) return false
+  if (worktree === root) return true
+  // The recorder and the stopping client can enter the same project through different symlinks.
+  try {
+    const [recorded, current] = await Promise.all([stat(worktree, { bigint: true }), stat(root, { bigint: true })])
+    return recorded.dev === current.dev && recorded.ino === current.ino
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR'].includes((err as NodeJS.ErrnoException).code ?? '')) return false
+    throw new ProofError('invalid', `Cannot verify recording project: ${(err as Error).message}`)
+  }
 }
 
 export function defaultIsAlive(pid: number): boolean {

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { createProofStore, defaultIsAlive, defaultStopProcess, ProofError } from './proof-store.ts'
 import { POINTER_EVERY_MS, recordLoop, stopReason, type RecordSettings } from './recorder.ts'
@@ -618,30 +618,31 @@ test('Linux recorder shutdown checks the live CLI, command, session and project 
   for (const name of ['gif-proof', 'orca-gif-proof', 'other']) {
     await writeFile(path.join(bin, name), 'setInterval(() => {}, 1000)')
   }
-  for (const [launcher, command, wrongSession, wrongProject, expectStop] of [
-    ['gif-proof', 'record', false, false, true],
-    ['orca-gif-proof', 'record', false, false, true],
-    ['other', 'record', false, false, false],
-    ['gif-proof', 'other', false, false, false],
-    ['gif-proof', 'record', true, false, false],
-    ['gif-proof', 'record', false, true, false],
+  const alias = path.join(root, 'project-link')
+  await symlink(root, alias)
+  for (const [launcher, command, wrongSession, recorderRoot, expectStop] of [
+    ['gif-proof', 'record', false, root, true],
+    ['orca-gif-proof', 'record', false, root, true],
+    ['gif-proof', 'record', false, alias, true],
+    ['other', 'record', false, root, false],
+    ['gif-proof', 'other', false, root, false],
+    ['gif-proof', 'record', true, root, false],
+    ['gif-proof', 'record', false, root + '-other', false],
   ] as const) {
-    const stopped: number[] = []
     const store = createProofStore({
-      root, run: fakeRun().run,
+      root: recorderRoot === alias ? alias : root, run: fakeRun().run,
       spawnRecorder: session => {
         const child = spawn(process.execPath, [
           path.join(bin, launcher), command, '--session', wrongSession ? session.id + '-other' : session.id,
-          '--root', wrongProject ? root + '-other' : root,
+          '--root', recorderRoot,
         ], { stdio: 'ignore' })
         t.after(() => { child.kill() })
         return child.pid!
       },
-      stopProcess: async pid => { stopped.push(pid) },
     })
     const session = await store.start({ auto: true })
-    await store.cancel()
-    assert.deepEqual(stopped, expectStop ? [session.recorder!.pid] : [], launcher + ' ' + command)
+    await createProofStore({ root, run: fakeRun().run }).cancel()
+    assert.equal(defaultIsAlive(session.recorder!.pid), !expectStop, `${launcher} ${command} ${recorderRoot}`)
   }
 })
 
