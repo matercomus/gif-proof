@@ -1502,7 +1502,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
             caps.push({ file, from: l.from, to: l.to, fontOption: font.option })
           }
         }
-        const script = smoothFilter({ fps: SMOOTH_FPS, width, height, captions: caps, layout, barColor: BAR_COLOR, textColor: TEXT_COLOR, boxes: boxFilters(session.annotations ?? []) })
+        const script = smoothFilter({ fps: SMOOTH_FPS, frameCount: Math.round(plan.totalMs / plan.tickMs), width, height, captions: caps, layout, barColor: BAR_COLOR, textColor: TEXT_COLOR, boxes: boxFilters(session.annotations ?? []) })
         await writeFile(path.join(sdir, 'smooth.filter'), script)
         const res = await run(ffmpegBin, smoothGifArgs({ list: 'smooth.ffconcat', script: 'smooth.filter', output: partial }), { cwd: sdir, timeoutMs: 600_000 })
         return { res, bar: caps ? layout.bar : 0 }
