@@ -1,0 +1,12 @@
+{
+  "name": "gif-proof-plugins",
+  "description": "Standalone browser GIF recording skills for coding agents.",
+  "owner": { "name": "matercomus" },
+  "plugins": [
+    {
+      "name": "gif-proof",
+      "source": "./",
+      "description": "Record captioned GIF walkthroughs with the standalone gif-proof CLI."
+    }
+  ]
+}

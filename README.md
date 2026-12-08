@@ -8,7 +8,7 @@ A standalone CLI any coding agent can use to record a smooth, captioned GIF proo
 
 ## Install for Claude Code or Codex
 
-Install **Git, Node.js LTS 22.18 or newer, Chrome or Chromium, and FFmpeg 7 or newer**. The CLI runs directly from source. [Installation by OS](#installation-and-support)
+Install **Git, Node.js LTS 22.18 or newer, Chrome or Chromium, and FFmpeg 7 or newer**. Install from the GitHub checkout. There is no JavaScript dependency installation or build step. [Installation by OS](#installation-and-support)
 
 ```sh
 git clone https://github.com/matercomus/gif-proof.git
@@ -63,7 +63,7 @@ Run `node bin/gif-proof doctor` to check tool discovery. Set `ORCA_GIF_PROOF_CHR
 
 `start --url` opens headless Chrome with a temporary profile. Each `act` sends browser input and records the cursor, page and transitions. A labelled `snap` holds a key state for 1.6 seconds. At `finish`, FFmpeg encodes the action and holds into a 20 fps GIF, 960 pixels wide by default.
 
-New projects keep recordings in `.gif-proofs/`. Projects that already have `.orca/gif-proofs/` keep using their existing recordings. Pass a path such as `--out ./walkthrough.gif` to create a shareable copy.
+New projects keep recordings in `.gif-proofs/`. Existing projects can continue using `.orca/gif-proofs/` in place. Pass a path such as `--out ./walkthrough.gif` to create a shareable copy. [Storage selection](docs/map/tickets/06-storage-layout.md)
 
 ## Optional Orca panel
 
@@ -79,6 +79,10 @@ Orca also provides `--worktree` selectors and capture of its own tab or window. 
 
 ## Roadmap and contributing
 
-Next steps are to release the Claude Code and Codex plugin packages through their distribution channels, verify smooth recording on macOS and Windows, and add native desktop video backends. A first contribution can be as small as running the walkthrough on your OS and reporting what happened. Example recordings and fixes for unclear diagnostics are welcome too. [Good first issues and contributor guide](CONTRIBUTING.md#good-first-issues)
+- **Agent plugins.** Test the tagged release from Git and prepare public Claude Code and Codex directory listings. Both agents can already load the bundled skill from a local checkout.
+- **npm distribution.** Build and test a JavaScript release artifact before publishing `gif-proof`. The current source distribution uses Node’s TypeScript support outside `node_modules`.
+- **Platform support.** Verify smooth recording on macOS and Windows, then add native desktop video backends.
+
+A first contribution can be as small as running the walkthrough on your OS and reporting what happened. Example recordings and fixes for unclear diagnostics are welcome too. [Good first issues and contributor guide](CONTRIBUTING.md#good-first-issues)
 
 [MIT license](LICENSE)
