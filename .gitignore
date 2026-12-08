@@ -1,6 +1,7 @@
 node_modules/
 .orca/
+.gif-proofs/
 
-# Skill copies written by `orca-gif-proof install-skill` (they hold a machine path)
+# Skill copies written by `gif-proof install-skill` (they hold a machine path)
 .agents/skills/gif-proof/
 .claude/skills/gif-proof/

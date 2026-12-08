@@ -37,8 +37,8 @@ async function setup(fake: FakeOptions = {}) {
     isAlive: (pid) => alive.has(pid),
     stopProcess: async (pid) => {
       // What the recorder would see: is its session's folder still there when it is stopped?
-      const id = JSON.parse(await readFile(path.join(root, '.orca/gif-proofs/active.json'), 'utf8').catch(() => '{}')).sessionId
-      log.push(`stop ${pid} session-folder=${id ? existsSync(path.join(root, '.orca/gif-proofs', id)) : 'none'}`)
+      const id = JSON.parse(await readFile(path.join(root, '.gif-proofs/active.json'), 'utf8').catch(() => '{}')).sessionId
+      log.push(`stop ${pid} session-folder=${id ? existsSync(path.join(root, '.gif-proofs', id)) : 'none'}`)
       alive.delete(pid)
     },
   })

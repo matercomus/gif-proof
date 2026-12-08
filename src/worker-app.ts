@@ -7,6 +7,8 @@ import { open, stat } from 'node:fs/promises'
 import { dirname, join, relative, sep } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions } from './core/types.ts'
 import { resolvePluginKey } from './core/plugin-identity.ts'
+import { resolveProofDir } from './core/storage.ts'
+import { LEGACY_PROOF_DIR } from './core/proof-paths.ts'
 import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
 
 /** What src/core/proof-store.ts exports, as far as the worker uses it. */
@@ -154,9 +156,9 @@ export function createWorker(deps: WorkerDeps) {
     }
   }
   let changedAt = now()
-  let watcher: { close(): void } | null = null
+  const watchers = new Map<string, { recursive: boolean; close(): void }>()
   let watchedRoot: string | null = null
-  let watchedPath: string | null = null
+  let watchedStoreDir: string | null = null
   let postTimer: ReturnType<typeof setTimeout> | null = null
   let pendingReason = ''
   type Press = { claimedBy: string | null; claims: number; resolve: (r: { ok: boolean; detail: string }) => void }
@@ -222,7 +224,7 @@ export function createWorker(deps: WorkerDeps) {
   }
 
   function storeKey(root: string): string {
-    return `${root}\u0000${debug.ffmpegBin ?? ''}`
+    return `${resolveProofDir(root)}\u0000${debug.ffmpegBin ?? ''}`
   }
 
   function storeFor(root: string): Promise<ProofStore> {
@@ -347,36 +349,46 @@ export function createWorker(deps: WorkerDeps) {
   }
 
   function disarm(): void {
-    watcher?.close()
-    watcher = null
-    watchedPath = null
+    for (const watcher of watchers.values()) watcher.close()
+    watchers.clear()
+    watchedStoreDir = null
   }
 
-  /** Watches `<root>/.orca/gif-proofs/`, or the nearest existing parent until it appears. */
-  function arm(root: string | null): void {
-    if (!watch) return
+  /** Watch the resolved store and its parents so creation, removal and legacy fallback rearm. */
+  function arm(root: string | null): boolean {
+    if (!watch) return false
     if (root !== watchedRoot) {
       disarm()
       watchedRoot = root
     }
-    if (!root) return
-    const dir = join(root, '.orca', 'gif-proofs')
-    const path = [dir, join(root, '.orca'), root].find((p) => existsSync(p)) ?? null
-    if (!path || path === watchedPath) return
-    disarm()
-    watchedPath = path
-    try {
-      watcher = watch(path, { recursive: path === dir }, () => {
-        if (path === dir) notify('files')
-        else if (existsSync(dir)) {
-          arm(root)
-          notify('files')
-        } else if (watchedPath !== join(root, '.orca') && existsSync(join(root, '.orca'))) arm(root)
-      })
-    } catch (err) {
-      watchedPath = null
-      orca?.log(`watch ${path} failed: ${messageOf(err)}`)
+    if (!root) return false
+    const dir = resolveProofDir(root)
+    let changed = watchedStoreDir !== dir
+    watchedStoreDir = dir
+    const paths = new Set([root, dirname(join(root, LEGACY_PROOF_DIR)), dir].filter(p => existsSync(p)))
+    for (const [path, watcher] of watchers) {
+      if (!paths.has(path) || watcher.recursive !== (path === dir)) {
+        watcher.close()
+        watchers.delete(path)
+        changed = true
+      }
     }
+    for (const path of paths) {
+      if (watchers.has(path)) continue
+      try {
+        const recursive = path === dir
+        const watcher = watch(path, { recursive }, () => {
+          if (watchedRoot !== root) return
+          const treeChanged = arm(root)
+          if (path === watchedStoreDir || treeChanged) notify('files')
+        })
+        watchers.set(path, { recursive, close: () => watcher.close() })
+        changed = true
+      } catch (err) {
+        orca?.log(`watch ${path} failed: ${messageOf(err)}`)
+      }
+    }
+    return changed
   }
 
   async function rearm(): Promise<void> {

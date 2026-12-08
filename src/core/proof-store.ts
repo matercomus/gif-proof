@@ -1,5 +1,5 @@
 // The proof store: recording sessions, frames and finished GIF proofs of one worktree.
-// Persistent state lives under `<root>/.orca/gif-proofs/`; every method re-reads it so
+// Persistent state lives in the resolved proof directory; every method re-reads it so
 // the CLI and worker agree. `run` is the one seam (real or fake).
 
 import { type Annotation, parseAnnotations } from './annotations.ts'
@@ -78,6 +78,7 @@ import { detectScreencast, locate, renderScreencast, startScreencast, stopScreen
 import { cutRange, locateMoments, sentence, videoCaptions } from './video.ts'
 import { findChrome } from './cdp.ts'
 import { defaultOrcaBin } from './runtime.ts'
+import { resolveProofDir } from './storage.ts'
 import {
   act as smoothAct,
   type ActVerb,
@@ -279,9 +280,9 @@ const toPosix = (p: string) => p.split(path.sep).join('/')
 // ---------------------------------------------------------------- recorder process
 
 /** The CLI shim the default recorder runs. */
-export const BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'orca-gif-proof')
+export const BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'gif-proof')
 
-/** Spawns `orca-gif-proof record` detached, so it outlives the CLI call and the Orca worker. */
+/** Spawns `gif-proof record` detached, so it outlives the CLI call and the Orca worker. */
 export function defaultSpawnRecorder(session: Session, root: string, pluginKey?: string): number {
   const child = spawn(process.execPath, [BIN_PATH, 'record', '--session', session.id, '--root', root], {
     cwd: root,
@@ -354,7 +355,7 @@ const captureClocks = new Map<string, number | null>()
 
 export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const root = path.resolve(opts.root)
-  const dir = path.join(root, '.orca', 'gif-proofs')
+  const dir = resolveProofDir(root, opts.recorderSessionId)
   const run = opts.run ?? realRun
   const now = opts.now ?? Date.now
   const ffmpegBin = opts.ffmpegBin ?? (process.env.ORCA_GIF_PROOF_FFMPEG || 'ffmpeg')
@@ -700,11 +701,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   async function act(verb: ActVerb, args: string[]) {
     const s = await active()
-    if (!s) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start --url <page>`.')
+    if (!s) throw new ProofError('no_session', 'No session is recording', 'Start one with `gif-proof start --url <page>`.')
     if (s.captureMode !== 'smooth') {
       throw new ProofError('invalid', 'act drives the smooth recording browser, and this session records the Orca tab in stills', 'Drive it with orca goto, click and fill, or start a smooth session (the default).')
     }
-    if (!s.recorder || !s.smooth?.port) throw new ProofError('capture_failed', 'The recording browser is not running', 'Run `orca-gif-proof status`; start again if the recorder stopped.')
+    if (!s.recorder || !s.smooth?.port) throw new ProofError('capture_failed', 'The recording browser is not running', 'Run `gif-proof status`; start again if the recorder stopped.')
     try {
       return await smoothAct({ sdir: sessionDir(s.id), port: s.smooth.port, annotations: s.annotations ?? [], verb, args })
     } catch (err) {
@@ -715,7 +716,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   /** A snap in a smooth session: a still of the recording browser, held in the GIF with its label. */
   async function smoothSnap(session: Session, label: string | null, step: Annotation[]): Promise<SnapResult> {
     const port = session.smooth?.port
-    if (!port || !session.recorder) throw new ProofError('capture_failed', 'The recording browser is not running', 'Run `orca-gif-proof status`; start again if the recorder stopped.')
+    if (!port || !session.recorder) throw new ProofError('capture_failed', 'The recording browser is not running', 'Run `gif-proof status`; start again if the recorder stopped.')
     const scratch = await captureScratch()
     const tmp = path.join(scratch, 'capture.png')
     try {
@@ -1006,7 +1007,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
     let session = await active()
     if (!session) {
-      if (!o.autoStart) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
+      if (!o.autoStart) throw new ProofError('no_session', 'No session is recording', 'Start one with `gif-proof start`.')
       session = await start()
     }
     const step = o.annotations ? parseAnnotations(o.annotations) : []
@@ -1062,7 +1063,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     try {
       const id = await activeId()
       const stored = id ? await readSession(id) : null
-      if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`.')
+      if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `gif-proof start`.')
       const source = o.source ?? stored.recorder?.source ?? 'auto'
       if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
       scratch = await captureScratch()
@@ -1138,7 +1139,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     return {
       id: s.id,
       path: gif,
-      embedPath: s.embedPath,
+      embedPath: s.embedPath || (typeof s.copy === 'string' && inRoot(s.copy) ? s.copy : toPosix(path.relative(root, gif))),
       createdAt: s.createdAt,
       worktree: root,
       worktreeName: path.basename(root),
@@ -1316,9 +1317,9 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     // Sweep dead owners even when validation/no-frames/missing ffmpeg prevents encoding.
     await scrubAbandonedCaptures()
     const opt = finishOptions(o)
-    const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `orca-gif-proof snap --label "..."`.')
+    const noFrames = () => new ProofError('no_frames', 'The session has no frames yet', 'Capture at least one with `gif-proof snap --label "..."`.')
     const before = await active()
-    if (!before) throw new ProofError('no_session', 'No session is recording', 'Start one with `orca-gif-proof start`, then snap frames.')
+    if (!before) throw new ProofError('no_session', 'No session is recording', 'Start one with `gif-proof start`, then snap frames.')
     if (opt.fps !== null && before.video) {
       throw new ProofError('invalid', 'This session records video, which keeps its own timing, so fps does not apply', 'Finish without --fps.')
     }
@@ -1327,7 +1328,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     if (before.frames.length === 0 && !smooth) {
       // Nothing is stopped: a running recorder (and video) keeps going until a frame lands.
       if (before.recorder) {
-        throw new ProofError('no_frames', 'The session has no frames yet; the recorder is still running', 'Wait until the picture changes, or capture one with `orca-gif-proof snap --label "..."`, then finish again.')
+        throw new ProofError('no_frames', 'The session has no frames yet; the recorder is still running', 'Wait until the picture changes, or capture one with `gif-proof snap --label "..."`, then finish again.')
       }
       throw noFrames()
     }
@@ -1473,7 +1474,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       const vp = session.smooth?.viewport ?? SMOOTH_VIEWPORT
       const { frames: raw, actions } = await readSmoothLogs(sdir)
       if (!raw.length && !snaps.length) {
-        throw new ProofError('no_frames', 'The recording browser sent no frames', 'Drive the page with `orca-gif-proof act ...` before finishing.')
+        throw new ProofError('no_frames', 'The recording browser sent no frames', 'Drive the page with `gif-proof act ...` before finishing.')
       }
       // Stills join the stream as JPEGs of the stream's size: the concat demuxer needs one format.
       const holds: Hold[] = []
@@ -1647,7 +1648,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const gif = path.join(dir, `${pid}.gif`)
     const side = path.join(dir, `${pid}.json`)
     const s = await readJson<Sidecar>(side)
-    if (!s && !(await exists(gif))) throw new ProofError('not_found', `No proof named ${pid}`, 'See `orca-gif-proof list`.')
+    if (!s && !(await exists(gif))) throw new ProofError('not_found', `No proof named ${pid}`, 'See `gif-proof list`.')
     // Only inside the worktree: an old or hand-edited sidecar cannot delete anything else.
     for (const c of [inRoot(s?.copy), inRoot(s?.video?.copy)]) if (c) await rm(c, { force: true })
     await rm(path.join(dir, `${pid}.mp4`), { force: true })

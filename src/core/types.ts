@@ -250,7 +250,7 @@ export type FinishOptions = {
   /** Scale the GIF down to this width when frames are wider. Default 960. */
   maxWidth?: number
   /**
-   * GIF name inside `.orca/gif-proofs/` (`.gif` added when missing). A value with a folder
+   * GIF name inside the resolved proof directory (`.gif` added when missing). A value with a folder
    * part also copies the GIF there, and `embedPath` then points at the copy.
    */
   out?: string
@@ -259,7 +259,7 @@ export type FinishOptions = {
 }
 
 export type ProofStoreOptions = {
-  /** Absolute worktree root; proofs live in `<root>/.orca/gif-proofs/`. */
+  /** Absolute project root; proofs use `.gif-proofs/`, or existing `.orca/gif-proofs/`. */
   root: string
   run?: Run
   now?: () => number
@@ -269,9 +269,11 @@ export type ProofStoreOptions = {
   gitBin?: string
   /** Override the window capture plugin key; defaults to this installation's identity. */
   pluginKey?: string
+  /** Internal detached-recorder selector; keeps that process attached to its session's store. */
+  recorderSessionId?: string
   /**
    * Starts the detached recorder process for a session and answers its pid. Default: spawns
-   * `bin/orca-gif-proof record --session <id>` detached. Tests inject a fake.
+   * `bin/gif-proof record --session <id>` detached. Tests inject a fake.
    */
   spawnRecorder?: (session: Session, settings: Omit<Recorder, 'pid' | 'startedAt'>) => number
   /** Whether a pid is alive, and how to stop it. Defaults use `process.kill`. */
@@ -300,7 +302,7 @@ export type ScreencastFns = {
 
 export interface ProofStore {
   readonly root: string
-  /** `<root>/.orca/gif-proofs`. */
+  /** Resolved storage directory: new `.gif-proofs/` or existing `.orca/gif-proofs/`. */
   readonly dir: string
   preflight(): Promise<Preflight>
   start(opts?: StartOptions): Promise<Session>

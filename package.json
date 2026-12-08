@@ -1,13 +1,14 @@
 {
-  "name": "orca-agent-gif-proof",
+  "name": "gif-proof",
   "version": "0.1.0",
   "private": true,
   "description": "Record browser walkthroughs as captioned GIFs, with smooth cursor motion, annotations and mosaic redaction.",
   "type": "module",
   "license": "MIT",
-  "repository": "github:matercomus/orca-agent-gif-proof",
+  "repository": "github:matercomus/gif-proof",
   "bin": {
-    "orca-gif-proof": "bin/orca-gif-proof"
+    "gif-proof": "bin/gif-proof",
+    "orca-gif-proof": "bin/gif-proof"
   },
   "engines": {
     "node": ">=22.18.0 <23 || >=23.6.0"

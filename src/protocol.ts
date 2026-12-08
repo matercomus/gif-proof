@@ -49,7 +49,7 @@ export type PanelState = {
   active: Session | null
   /** Newest first. */
   proofs: ProofCard[]
-  /** When the worker last saw `.orca/gif-proofs/` change (ms), or when it started watching. */
+  /** When the worker last saw the resolved proof directory change (ms), or started watching. */
   changedAt: number
   debug: DebugConfig
   /**
@@ -133,7 +133,7 @@ declare module 'orca' {
     'debug.result': { input: { nonce: string; ok: boolean; detail: string }; output: { ok: true } }
   }
   interface PluginPanelEvents {
-    /** Something under `.orca/gif-proofs/` or the target workspace changed: fetch state again. */
+    /** The proof directory or target workspace changed: fetch state again. */
     'proofs.changed': { reason: string }
     'debug.press': { nonce: string; control: string; proofId?: string; label?: string }
   }

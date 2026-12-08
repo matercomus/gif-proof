@@ -58,7 +58,7 @@ test('--help and --version', async () => {
   try {
     const h = await t.call('--help')
     assert.equal(h.code, 0)
-    assert.match(h.out, /orca-gif-proof start/)
+    assert.match(h.out, /gif-proof start/)
     assert.match(h.out, /install-skill/)
     const v = await t.call('--version')
     assert.equal(v.code, 0)
@@ -141,13 +141,13 @@ test('human output says what to do next', async () => {
     assert.match(started.out, /capturing every 0\.25 s/)
     assert.match(started.out, /Just do your work/)
     assert.match(started.out, /snap --label/)
-    assert.match(started.out, /orca-gif-proof finish/)
+    assert.match(started.out, /gif-proof finish/)
     await writeFile(path.join(t.root, 'a.png'), pngBytes(640, 480))
     assert.match((await t.call('snap', '--file', 'a.png', '--label', 'Step')).out, /Frame 1 captured from file: Step/)
     const fin = await t.call('finish')
     assert.equal(fin.code, 0)
     assert.match(fin.out, /GIF proof: .*proof-20261204-090507\.gif/)
-    assert.match(fin.out, /!\[GIF proof: Step\]\(\.orca\/gif-proofs\/proof-20261204-090507\.gif\)/)
+    assert.match(fin.out, /!\[GIF proof: Step\]\(\.gif-proofs\/proof-20261204-090507\.gif\)/)
     const noSession = await t.call('snap', '--file', 'a.png')
     assert.equal(noSession.code, 1)
     assert.match(noSession.err, /No session is recording\nStart one/)
@@ -210,6 +210,31 @@ test('doctor ok', async () => {
     assert.deepEqual(j.body.result.ffmpeg, { ok: true, version: '7.1-test', drawtext: true, hint: null })
   } finally {
     await t.cleanup()
+  }
+})
+
+test('standalone doctor omits unavailable optional integrations and preserves JSON fields', async () => {
+  const t = await cli({ orcaStatus: false })
+  try {
+    const human = await t.call('doctor')
+    assert.equal(human.code, 0)
+    assert.equal(human.err, '')
+    assert.doesNotMatch(human.out, /(?:^|\n)(?:orca|video):|GNOME|stills/i)
+    assert.match(human.out, /ffmpeg:/)
+    assert.match(human.out, /smooth \(default\):/)
+    const json = await t.json('doctor')
+    assert.equal(json.body.result.orca.ok, false)
+    assert.equal(json.body.result.screencast.ok, false)
+  } finally {
+    await t.cleanup()
+  }
+  const missing = await cli({ noFfmpeg: true, orcaStatus: false })
+  try {
+    const human = await missing.call('doctor')
+    assert.equal(human.code, 3)
+    assert.doesNotMatch(human.out + human.err, /(?:^|\n)(?:orca|video):|GNOME/i)
+  } finally {
+    await missing.cleanup()
   }
 })
 

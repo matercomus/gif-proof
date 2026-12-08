@@ -1,4 +1,4 @@
-// orca-gif-proof: record GIF proofs from an agent's terminal. Argument parsing and output only;
+// gif-proof: record GIF proofs from an agent's terminal. Argument parsing and output only;
 // the work happens in the proof store.
 
 import { readFileSync } from 'node:fs'
@@ -41,10 +41,10 @@ const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 
 const USAGE = `Record a browser walkthrough as a captioned GIF.
 
-  orca-gif-proof start --url <page>
-  orca-gif-proof act click "<CSS selector>"
-  orca-gif-proof snap --label "Opened the details"
-  orca-gif-proof finish --out ./walkthrough.gif
+  gif-proof start --url <page>
+  gif-proof act click "<CSS selector>"
+  gif-proof snap --label "Opened the details"
+  gif-proof finish --out ./walkthrough.gif
 
 Record
   start [--url <page>] [--annotations <json>] [--max-seconds <n>] [--force]
@@ -60,7 +60,7 @@ Record
   status | list                 Show the active session or browse finished proofs.
   cancel | remove <id>          Discard a session or delete a proof and its exported copy.
 
-Orca stills and video
+Optional Orca stills and video
   start --steps [--source auto|browser|window] [--interval <seconds>] [--max-frames <n>]
                 [--max-seconds <n>] [--annotations <json>] [--video] [--force]
   start --steps --manual        Capture only when you call snap.
@@ -75,13 +75,14 @@ Annotations
   Kinds: highlight, outline, badge, text, redact. Set redactions at start. Video excludes annotations.
 
 Setup
-  doctor                        Check FFmpeg (7.0+), Chrome and optional Orca features.
+  doctor                        Check FFmpeg (7.0+) and Chrome; include available Orca features.
   install-skill [--scope worktree|user]
                                 Install recording instructions for your coding agent.
   --help | --version
 
 Commands accept --json for structured output and --worktree <selector> to select an Orca
-worktree. By default, proofs live in .orca/gif-proofs/ under the current project.
+worktree. By default, proofs live in .gif-proofs/ under the current project.
+orca-gif-proof remains available as a compatibility alias.
 Exit codes: 0 success, 1 recording or export failure, 2 invalid input, 3 FFmpeg unavailable or too old.`
 
 type Spec = { flags: string[]; values: string[]; positional: number }
@@ -191,7 +192,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
 
   const fail = (code: string, message: string, hint: string | undefined, exit: number): number => {
     if (json) out(JSON.stringify({ ok: false, error: hint ? { code, message, hint } : { code, message } }))
-    else err(`orca-gif-proof: ${message}${hint ? `\n${hint}` : ''}`)
+    else err(`gif-proof: ${message}${hint ? `\n${hint}` : ''}`)
     return exit
   }
 
@@ -208,7 +209,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
     out(version())
     return 0
   }
-  if (!SPECS[cmd]) return fail('usage', `Unknown command: ${cmd}`, 'Run `orca-gif-proof --help`.', 2)
+  if (!SPECS[cmd]) return fail('usage', `Unknown command: ${cmd}`, 'Run `gif-proof --help`.', 2)
   if (rest.includes('--help') || rest.includes('-h')) {
     out(USAGE)
     return 0
@@ -221,6 +222,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
     const root = rootFlag ? path.resolve(rootFlag) : await resolveRoot({ cwd: io.cwd, worktree: a.values.get('worktree'), run: io.run, orcaBin })
     const store = createProofStore({
       root,
+      ...(cmd === 'record' && { recorderSessionId: a.values.get('session') }),
       run: io.run,
       now: io.now,
       orcaBin,
@@ -269,9 +271,9 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           return ok(
             s,
             `Recording ${s.id} in ${root}: smooth video of ${url ?? 'a blank page'} in a headless Chrome, up to 30 frames a second.\n` +
-              `Drive it with orca-gif-proof act (goto, click, fill, type, press, hover, scroll, wait); each action shows a gliding cursor.\n` +
-              `At a key moment, orca-gif-proof snap --label "<what it shows>" holds that picture with its caption.\n` +
-              `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
+              `Drive it with gif-proof act (goto, click, fill, type, press, hover, scroll, wait); each action shows a gliding cursor.\n` +
+              `At a key moment, gif-proof snap --label "<what it shows>" holds that picture with its caption.\n` +
+              `When done: gif-proof finish (stops the recorder and builds the GIF).`
           )
         }
         if (manual && (video || source || interval !== undefined || maxFrames !== undefined || maxSeconds !== undefined)) {
@@ -288,19 +290,19 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           video: video || undefined,
         })
         if (manual) {
-          return ok(s, `Recording ${s.id} in ${root}, manual: frames only on snap.\nNext: orca-gif-proof snap --label "<what this step shows>" once per step, then orca-gif-proof finish`)
+          return ok(s, `Recording ${s.id} in ${root}, manual: frames only on snap.\nNext: gif-proof snap --label "<what this step shows>" once per step, then gif-proof finish`)
         }
         const r = s.recorder
         if (!r) {
-          return ok(s, `Recording ${s.id} in ${root}, but the recorder process is not running, so frames come only from snap.\n${videoLine(s)}Next: orca-gif-proof snap --label "<what this step shows>", then orca-gif-proof finish`)
+          return ok(s, `Recording ${s.id} in ${root}, but the recorder process is not running, so frames come only from snap.\n${videoLine(s)}Next: gif-proof snap --label "<what this step shows>", then gif-proof finish`)
         }
         const every = `every ${r.intervalMs / 1000} s from ${r.source === 'auto' ? 'the Orca browser tab, else the Orca window' : `the ${r.source}`}`
         return ok(
           s,
           `Recording ${s.id} in ${root}: capturing ${every}, keeping a frame whenever the picture changes${r.source === 'window' ? '' : ' and following the pointer in the browser'}.\n` +
             videoLine(s) +
-            `Just do your work. At a key moment, orca-gif-proof snap --label "<what it shows>" adds a labelled frame.\n` +
-            `When done: orca-gif-proof finish (stops the recorder and builds the GIF).`
+            `Just do your work. At a key moment, gif-proof snap --label "<what it shows>" adds a labelled frame.\n` +
+            `When done: gif-proof finish (stops the recorder and builds the GIF).`
         )
       }
       case 'act': {
@@ -325,7 +327,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         if (!json) for (const w of r.warnings) err(`warning: ${w}`)
         return ok(
           r,
-          `Frame ${r.frame.file.replace(/\D/g, '').replace(/^0+(?=\d)/, '')} captured from ${r.frame.source}${r.frame.label ? `: ${r.frame.label}` : ''} (${n} in session).\nNext: snap the next step, or orca-gif-proof finish`
+          `Frame ${r.frame.file.replace(/\D/g, '').replace(/^0+(?=\d)/, '')} captured from ${r.frame.source}${r.frame.label ? `: ${r.frame.label}` : ''} (${n} in session).\nNext: snap the next step, or gif-proof finish`
         )
       }
       case 'finish': {
@@ -356,10 +358,10 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
       }
       case 'status': {
         const s = await store.active()
-        if (!s) return ok(null, 'No session is recording.\nStart one: orca-gif-proof start')
+        if (!s) return ok(null, 'No session is recording.\nStart one: gif-proof start')
         const lines = s.frames.map(frameLine)
         const rec = s.recorder && s.captureMode === 'smooth'
-          ? `Smooth recorder running (pid ${s.recorder.pid}, browser ${s.smooth?.port ? `on port ${s.smooth.port}` : 'starting'}); drive it with orca-gif-proof act.`
+          ? `Smooth recorder running (pid ${s.recorder.pid}, browser ${s.smooth?.port ? `on port ${s.smooth.port}` : 'starting'}); drive it with gif-proof act.`
           : s.recorder
           ? `Recorder running (pid ${s.recorder.pid}, every ${s.recorder.intervalMs / 1000} s, ${s.recorder.source}).`
           : s.recorderStopped
@@ -370,7 +372,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const vid = s.video ? ` Video recording (${s.video.backend}, pid ${s.video.pid}).` : s.videoUnavailable ? ` No video: ${s.videoUnavailable}` : ''
         return ok(
           s,
-          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}${vid}${ptr}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: orca-gif-proof snap --label "..." or orca-gif-proof finish`
+          `Recording ${s.id}${s.branch ? ` on ${s.branch}` : ''}, ${s.frames.length} frame${s.frames.length === 1 ? '' : 's'}. ${rec}${vid}${ptr}\n${lines.join('\n')}${lines.length ? '\n' : ''}Next: gif-proof snap --label "..." or gif-proof finish`
         )
       }
       case 'record': {
@@ -450,16 +452,18 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
       case 'doctor': {
         const pf = await store.preflight()
         if (!pf.ffmpeg.ok) {
-          if (!json) out(`ffmpeg: ${pf.ffmpeg.version ?? 'unavailable'}\norca: ${pf.orca.ok ? 'ok' : 'not answering'}`)
+          if (!json) out(`ffmpeg: ${pf.ffmpeg.version ?? 'unavailable'}`)
           return fail('ffmpeg_missing', 'A working FFmpeg 7.0 or newer is required', pf.ffmpeg.hint ?? undefined, 3)
         }
         const lines = [
           `ffmpeg: ${pf.ffmpeg.version ?? 'ok'} (requires 7.0 or newer)`,
           `captions (drawtext): ${pf.ffmpeg.drawtext ? 'yes' : 'no, frames will have no caption bar'}`,
-          `orca: ${pf.orca.ok ? 'ok' : 'unavailable (optional for smooth recording)'}`,
-          `smooth (default): ${findChrome(io.env) ? `yes, ${findChrome(io.env)}` : 'no Chrome or Chromium found; set ORCA_GIF_PROOF_CHROME or use start --steps'}`,
-          `video (start --steps --video): ${pf.screencast.ok ? `yes, ${pf.screencast.backend}. ${pf.screencast.reason}` : `no, stills only. ${pf.screencast.reason}`}`,
+          `smooth (default): ${findChrome(io.env) ? `yes, ${findChrome(io.env)}` : 'install Chrome or Chromium, or set ORCA_GIF_PROOF_CHROME to its executable'}`,
         ]
+        if (pf.orca.ok) {
+          lines.push('orca: ok')
+          lines.push(`video (start --steps --video): ${pf.screencast.ok ? `yes, ${pf.screencast.backend}. ${pf.screencast.reason}` : `no, stills only. ${pf.screencast.reason}`}`)
+        }
         return ok(pf, lines.join('\n'))
       }
       case 'install-skill': {
@@ -474,7 +478,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
     }
     return fail('usage', `Unknown command: ${cmd}`, undefined, 2)
   } catch (e) {
-    if (e instanceof UsageError) return fail('usage', e.message, 'Run `orca-gif-proof --help`.', 2)
+    if (e instanceof UsageError) return fail('usage', e.message, 'Run `gif-proof --help`.', 2)
     if (e instanceof ProofError) return fail(e.code, e.message, e.hint, e.code === 'ffmpeg_missing' ? 3 : e.code === 'invalid' ? 2 : 1)
     return fail('error', (e as Error)?.message ?? String(e), undefined, 1)
   }

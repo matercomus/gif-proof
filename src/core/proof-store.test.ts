@@ -60,7 +60,7 @@ test('start creates the session folder, active.json and a self-ignoring folder',
   const t = await setup({ branch: 'feature/x' })
   try {
     const s = await t.store.start()
-    assert.equal(t.store.dir, path.join(t.root, '.orca', 'gif-proofs'))
+    assert.equal(t.store.dir, path.join(t.root, '.gif-proofs'))
     assert.equal(s.branch, 'feature/x')
     assert.equal(s.worktree, t.root)
     assert.deepEqual(s.frames, [])
@@ -308,7 +308,7 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
     const expected: Proof = {
       id: 'proof-20261204-090507',
       path: path.join(t.store.dir, 'proof-20261204-090507.gif'),
-      embedPath: '.orca/gif-proofs/proof-20261204-090507.gif',
+      embedPath: '.gif-proofs/proof-20261204-090507.gif',
       createdAt: T0,
       worktree: t.root,
       worktreeName: path.basename(t.root),
@@ -324,7 +324,7 @@ test('finish: two ffmpeg passes with the exact arguments, sidecar, cleanup', asy
       video: null,
     }
     assert.deepEqual(proof, expected)
-    assert.equal(proofMarkdown(proof), '![GIF proof: One](.orca/gif-proofs/proof-20261204-090507.gif)')
+    assert.equal(proofMarkdown(proof), '![GIF proof: One](.gif-proofs/proof-20261204-090507.gif)')
     assert.ok(!existsSync(sdir), 'frames deleted')
     assert.ok(!existsSync(path.join(t.store.dir, 'active.json')))
     assert.equal(await t.store.active(), null)
@@ -496,7 +496,7 @@ test('finish: out names the GIF; a folder part also copies it and embedPath poin
     const p1 = await t.store.finish({ out: 'login-flow' })
     assert.equal(p1.id, 'login-flow')
     assert.equal(p1.path, path.join(t.store.dir, 'login-flow.gif'))
-    assert.equal(p1.embedPath, '.orca/gif-proofs/login-flow.gif')
+    assert.equal(p1.embedPath, '.gif-proofs/login-flow.gif')
 
     await t.store.start()
     await t.store.snap({ file: await t.png('a.png') })
