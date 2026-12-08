@@ -29,10 +29,14 @@ watcher. Browser-safe identifiers in `src/core/proof-paths.ts` let the panel rec
 internal embed paths without labelling either as an additional export copy. Older sidecars
 without an embed path fall back to their recorded copy or the selected store's actual path.
 
-The file system is the only shared state. The CLI writes it; the worker watches the folder
+The file system is the only shared state. The CLI writes it; the worker watches both storage folders
 (`fs.watch`, plus a rescan on `workspace.changed` and `agent.status.changed`) and posts
 `proofs.changed` to open panels. Parent directory watches detect creation, removal and
-fallback; unrelated project edits do not trigger a panel refresh. The worker keeps nothing
+fallback. Watching the nonselected store catches older clients starting a session there.
+Directory device/inode identity is checked when rearming, so replacing a directory at the
+same path replaces its watcher too. Parent events with known unrelated filenames are
+discarded before storage resolution; missing filenames retain a conservative rescan.
+Unrelated project edits do not trigger a panel refresh. The worker keeps nothing
 in memory that a restart loses.
 
 Why: an agent's terminal cannot call a plugin worker, but both can reach the worktree.

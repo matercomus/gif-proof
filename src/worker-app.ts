@@ -8,7 +8,7 @@ import { dirname, join, relative, sep } from 'node:path'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions } from './core/types.ts'
 import { resolvePluginKey } from './core/plugin-identity.ts'
 import { resolveProofDir } from './core/storage.ts'
-import { LEGACY_PROOF_DIR } from './core/proof-paths.ts'
+import { DEFAULT_PROOF_DIR, LEGACY_PROOF_DIR } from './core/proof-paths.ts'
 import type { DebugConfig, PanelErrorCode, PanelState, ProofCard, RecorderLimits, Unavailable, WorkspaceInfo } from './protocol.ts'
 
 /** What src/core/proof-store.ts exports, as far as the worker uses it. */
@@ -20,7 +20,7 @@ export type StoreModule = {
 export type Watch = (
   path: string,
   opts: { recursive: boolean },
-  onChange: () => void
+  onChange: (eventType?: string, filename?: string | Buffer | null) => void
 ) => { close(): void }
 
 export type WorkerDeps = {
@@ -156,7 +156,7 @@ export function createWorker(deps: WorkerDeps) {
     }
   }
   let changedAt = now()
-  const watchers = new Map<string, { recursive: boolean; close(): void }>()
+  const watchers = new Map<string, { recursive: boolean; identity: string; close(): void }>()
   let watchedRoot: string | null = null
   let watchedStoreDir: string | null = null
   let postTimer: ReturnType<typeof setTimeout> | null = null
@@ -354,7 +354,7 @@ export function createWorker(deps: WorkerDeps) {
     watchedStoreDir = null
   }
 
-  /** Watch the resolved store and its parents so creation, removal and legacy fallback rearm. */
+  /** Watch both stores for precedence changes, and their parents for directory replacement. */
   function arm(root: string | null): boolean {
     if (!watch) return false
     if (root !== watchedRoot) {
@@ -365,24 +365,41 @@ export function createWorker(deps: WorkerDeps) {
     const dir = resolveProofDir(root)
     let changed = watchedStoreDir !== dir
     watchedStoreDir = dir
-    const paths = new Set([root, dirname(join(root, LEGACY_PROOF_DIR)), dir].filter(p => existsSync(p)))
+    const neutral = join(root, DEFAULT_PROOF_DIR)
+    const legacy = join(root, LEGACY_PROOF_DIR)
+    const legacyParent = dirname(legacy)
+    const paths = new Map<string, { recursive: boolean; identity: string }>()
+    for (const path of [root, legacyParent, neutral, legacy]) {
+      try {
+        const info = statSync(path, { bigint: true })
+        if (info.isDirectory()) paths.set(path, { recursive: path === neutral || path === legacy, identity: `${info.dev}:${info.ino}` })
+      } catch {}
+    }
     for (const [path, watcher] of watchers) {
-      if (!paths.has(path) || watcher.recursive !== (path === dir)) {
+      const current = paths.get(path)
+      if (!current || watcher.recursive !== current.recursive || watcher.identity !== current.identity) {
         watcher.close()
         watchers.delete(path)
         changed = true
       }
     }
-    for (const path of paths) {
+    for (const [path, current] of paths) {
       if (watchers.has(path)) continue
       try {
-        const recursive = path === dir
-        const watcher = watch(path, { recursive }, () => {
+        const watcher = watch(path, { recursive: current.recursive }, (_eventType, filename) => {
           if (watchedRoot !== root) return
+          // Known unrelated parent events cannot affect either store. Filter before
+          // resolving active metadata or statting the watched directories; missing
+          // filenames retain the conservative rescan required by fs.watch's API.
+          if (filename != null) {
+            const child = filename.toString().split(/[\\/]/)[0]
+            if (path === root && child !== DEFAULT_PROOF_DIR && child !== relative(root, legacyParent)) return
+            if (path === legacyParent && child !== relative(legacyParent, legacy)) return
+          }
           const treeChanged = arm(root)
           if (path === watchedStoreDir || treeChanged) notify('files')
         })
-        watchers.set(path, { recursive, close: () => watcher.close() })
+        watchers.set(path, { ...current, close: () => watcher.close() })
         changed = true
       } catch (err) {
         orca?.log(`watch ${path} failed: ${messageOf(err)}`)

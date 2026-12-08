@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { Preflight, Proof, ProofStore, ProofStoreOptions, Session, StartOptions } from './core/types.ts'
 import type { PanelState } from './protocol.ts'
 import { CHUNK_BYTES, createWorker, RECORDER_LIMITS, type StoreModule, type Watch } from './worker-app.ts'
@@ -165,13 +166,14 @@ afterEach(async () => {
   rmSync(other, { recursive: true, force: true })
 })
 
-async function setup(opts: { copied?: string | null; focused?: string | null; workerFactory?: typeof createWorker; legacy?: boolean; watch?: Watch } = {}) {
+async function setup(opts: { copied?: string | null; focused?: string | null; workerFactory?: typeof createWorker; legacy?: boolean; watch?: Watch | 'real'; prepare?: (root: string) => void } = {}) {
   root = mkdtempSync(join(tmpdir(), 'gif-proof-ws-'))
   other = mkdtempSync(join(tmpdir(), 'gif-proof-other-'))
   if (opts.legacy !== false) {
     mkdirSync(join(root, '.orca', 'gif-proofs'), { recursive: true })
     mkdirSync(join(other, '.orca', 'gif-proofs'), { recursive: true })
   }
+  opts.prepare?.(root)
   const focused = opts.focused === undefined ? WS : opts.focused
   const host = mockHost({
     results: {
@@ -191,7 +193,7 @@ async function setup(opts: { copied?: string | null; focused?: string | null; wo
   const copies: string[] = []
   const app = (opts.workerFactory ?? createWorker)({
     loadStore: async () => fake.module,
-    watch: opts.watch ?? null,
+    watch: opts.watch === 'real' ? undefined : opts.watch ?? null,
     debounceMs: 0,
     orcaBin: null,
     copyText: async (text) => {
@@ -224,7 +226,7 @@ test('normal panel startup uses neutral storage and internal Markdown in a new p
 })
 
 test('watchers follow storage creation and fallback without rescanning unrelated project edits', async () => {
-  type Observed = { recursive: boolean; change(): void }
+  type Observed = { recursive: boolean; change: Parameters<Watch>[2] }
   const observed = new Map<string, Observed>()
   const watch: Watch = (path, opts, change) => {
     const entry = { recursive: opts.recursive, change }
@@ -238,7 +240,8 @@ test('watchers follow storage creation and fallback without rescanning unrelated
   assert.equal(observed.get(root)?.recursive, false)
   const posts = worker.posts.length
   writeFileSync(join(root, 'unrelated.txt'), 'ordinary project edit')
-  observed.get(root)!.change()
+  observed.get(root)!.change('change', 'unrelated.txt')
+  observed.get(root)!.change('change', Buffer.from('unrelated.txt'))
   await settle()
   assert.equal(worker.posts.length, posts, 'parent events with unchanged storage do not refresh panels')
 
@@ -257,14 +260,14 @@ test('watchers follow storage creation and fallback without rescanning unrelated
   mkdirSync(legacy)
   observed.get(legacyParent)!.change()
   assert.equal(observed.has(neutral), true, 'legacy creation leaves an active neutral recording selected')
-  assert.equal(observed.has(legacy), false)
+  assert.equal(observed.get(legacy)?.recursive, true, 'the other store stays watched for active-session changes')
   await worker.request('proofs.state', {})
   assert.equal(fake.created.length, 1, 'cached store still addresses the active neutral recording')
 
   rmSync(join(neutral, 'active.json'))
   observed.get(neutral)!.change()
   assert.equal(observed.get(legacy)?.recursive, true)
-  assert.equal(observed.has(neutral), false)
+  assert.equal(observed.get(neutral)?.recursive, true, 'both stores stay watched across selection changes')
   await worker.request('proofs.state', {})
   assert.equal(fake.created.length, 2, 'cache resolves again when the selected store changes')
   rmSync(legacy, { recursive: true })
@@ -272,6 +275,64 @@ test('watchers follow storage creation and fallback without rescanning unrelated
   assert.equal(observed.get(neutral)?.recursive, true, 'removing legacy storage falls back to neutral storage')
   await worker.deactivate()
   assert.equal(observed.size, 0, 'all watchers close when the worker stops')
+})
+
+const filePosts = (worker: TestWorker) => worker.posts.filter(p => p.event === 'proofs.changed' && (p.payload as { reason: string }).reason === 'files').length
+
+async function waitForFilePost(worker: TestWorker, before: number): Promise<void> {
+  const until = Date.now() + 2000
+  while (Date.now() < until) {
+    if (filePosts(worker) > before) return
+    await delay(10)
+  }
+  assert.ok(filePosts(worker) > before, 'a real filesystem write must notify the panel')
+}
+
+test('real filesystem: starting a session in an existing nonselected store wakes the panel and switches its cache', async () => {
+  const { worker, fake } = await setup({
+    watch: 'real',
+    prepare: root => {
+      const neutral = join(root, '.gif-proofs')
+      mkdirSync(join(neutral, 'neutral-session'), { recursive: true })
+      writeFileSync(join(neutral, 'neutral-session/session.json'), JSON.stringify({ id: 'neutral-session', frames: [] }))
+      writeFileSync(join(neutral, 'active.json'), JSON.stringify({ sessionId: 'neutral-session' }))
+    },
+  })
+  await worker.request('proofs.state', {})
+  await delay(100)
+  assert.equal(resolveProofDir(root), join(root, '.gif-proofs'))
+  assert.equal(fake.created.length, 1)
+  const before = filePosts(worker)
+  const legacy = join(root, '.orca/gif-proofs')
+  mkdirSync(join(legacy, 'legacy-session'))
+  writeFileSync(join(legacy, 'legacy-session/session.json'), JSON.stringify({ id: 'legacy-session', frames: [] }))
+  writeFileSync(join(legacy, 'active.json'), JSON.stringify({ sessionId: 'legacy-session' }))
+  assert.equal(resolveProofDir(root), legacy, 'both active sessions retain legacy precedence')
+  await waitForFilePost(worker, before)
+  await worker.request('proofs.state', {})
+  assert.equal(fake.created.length, 2, 'the notification lets the panel select the legacy store')
+  await delay(150)
+  const quiet = filePosts(worker)
+  writeFileSync(join(root, 'unrelated.txt'), 'ordinary project edit')
+  writeFileSync(join(root, '.orca/unrelated.json'), '{}')
+  await delay(150)
+  assert.equal(filePosts(worker), quiet, 'unrelated root and legacy-parent writes do not refresh the panel')
+})
+
+test('real filesystem: deleting and immediately recreating the selected folder does not orphan its watcher', async () => {
+  const { worker, fake } = await setup({ legacy: false, watch: 'real', prepare: root => mkdirSync(join(root, '.gif-proofs')) })
+  await worker.request('proofs.state', {})
+  await delay(100)
+  const dir = join(root, '.gif-proofs')
+  rmSync(dir, { recursive: true })
+  mkdirSync(dir)
+  // Let removal/replacement events drain so they cannot satisfy the later write assertion.
+  await delay(150)
+  const before = filePosts(worker)
+  writeFileSync(join(dir, 'after-replacement.gif'), 'GIF89a')
+  await waitForFilePost(worker, before)
+  await worker.request('proofs.state', {})
+  assert.equal(fake.created.length, 1, 'same-path replacement keeps the store cache while reattaching its watcher')
 })
 
 test('state for the focused workspace, newest first, with Markdown', async () => {
