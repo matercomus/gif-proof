@@ -282,13 +282,13 @@ const toPosix = (p: string) => p.split(path.sep).join('/')
 export const BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'orca-gif-proof')
 
 /** Spawns `orca-gif-proof record` detached, so it outlives the CLI call and the Orca worker. */
-export function defaultSpawnRecorder(session: Session, root: string): number {
+export function defaultSpawnRecorder(session: Session, root: string, pluginKey?: string): number {
   const child = spawn(process.execPath, [BIN_PATH, 'record', '--session', session.id, '--root', root], {
     cwd: root,
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    env: process.env,
+    env: pluginKey === undefined ? process.env : { ...process.env, ORCA_GIF_PROOF_PLUGIN_KEY: pluginKey },
   })
   child.unref()
   if (!child.pid) throw new Error('the recorder process did not start')
@@ -364,7 +364,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   const isAlive = opts.isAlive ?? defaultIsAlive
   const stopProcess = opts.stopProcess ?? ((pid: number) => defaultStopProcess(pid, isAlive))
   const isScreencastHelper = opts.isScreencastHelper ?? defaultIsScreencastHelper
-  const spawnRecorder = opts.spawnRecorder ?? ((session: Session) => defaultSpawnRecorder(session, root))
+  const spawnRecorder = opts.spawnRecorder ?? ((session: Session) => defaultSpawnRecorder(session, root, pluginKey))
   // ffprobe sits beside ffmpeg.
   const ffprobeBin = ffmpegBin.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1')
   const sc: ScreencastFns = {
