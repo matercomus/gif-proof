@@ -25,7 +25,9 @@ import {
 import { pageScript } from './smooth-page.ts'
 
 test('scaled smooth exports protect source boxes and retain exactly the planned ticks through EOF', async t => {
-  if ((await realRun('ffmpeg', ['-version'])).code === 127) return t.skip('requires ffmpeg')
+  const ffmpeg = process.env.ORCA_GIF_PROOF_FFMPEG || 'ffmpeg'
+  const ffprobe = path.join(path.dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe')
+  if ((await realRun(ffmpeg, ['-version'])).code === 127) return t.skip('requires ffmpeg')
   const { root, cleanup } = await tempRoot()
   t.after(cleanup)
   const box = { x: 60, y: 20, width: 40, height: 20 }
@@ -53,14 +55,14 @@ test('scaled smooth exports protect source boxes and retain exactly the planned 
       layout: { fontSize: 12, bar: 24, pad: 8 }, barColor: '0', textColor: '0',
       boxes: boxFilters([{ kind: 'redact', box }]),
     }))
-    const encoded = await realRun('ffmpeg', smoothGifArgs({ list: 'clip.ffconcat', script: 'clip.filter', output: 'clip.gif' }), { cwd: root })
+    const encoded = await realRun(ffmpeg, smoothGifArgs({ list: 'clip.ffconcat', script: 'clip.filter', output: 'clip.gif' }), { cwd: root })
     assert.equal(encoded.code, 0, encoded.stderr)
-    const probed = await realRun('ffprobe', ['-v', 'error', '-ignore_loop', '1', '-show_frames', '-show_format', '-of', 'json', 'clip.gif'], { cwd: root })
+    const probed = await realRun(ffprobe, ['-v', 'error', '-ignore_loop', '1', '-show_frames', '-show_format', '-of', 'json', 'clip.gif'], { cwd: root })
     assert.equal(probed.code, 0, probed.stderr)
     const info = JSON.parse(probed.stdout)
     assert.equal(info.frames.length, count, 'decoded frame count matches the plan')
     assert.equal(Number(info.format.duration), count / 20, 'including the last frame delay')
-    const decoded = await realRun('ffmpeg', ['-v', 'error', '-ignore_loop', '1', '-i', 'clip.gif', '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-y', 'clip.rgb'], { cwd: root })
+    const decoded = await realRun(ffmpeg, ['-v', 'error', '-ignore_loop', '1', '-i', 'clip.gif', '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-y', 'clip.rgb'], { cwd: root })
     assert.equal(decoded.code, 0, decoded.stderr)
     const rgb = await readFile(path.join(root, 'clip.rgb'))
     assert.equal(rgb.length, count * 80 * 40 * 3)
