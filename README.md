@@ -49,7 +49,7 @@ Open `first-proof.gif` in your browser. You should see the cursor glide to the q
 
 ## Installation and support
 
-Start with [Git](https://git-scm.com/downloads) and a [current Node.js LTS](https://nodejs.org/en/download). The encoder needs `ffmpeg` and `ffprobe` on your PATH, with `drawtext`, `palettegen` and `paletteuse` for captioned output. The smooth recorder uses its own temporary Chrome profile.
+Start with [Git](https://git-scm.com/downloads) and a [current Node.js LTS](https://nodejs.org/en/download). The encoder needs `ffmpeg` and `ffprobe` on your PATH, with `drawtext`, `palettegen` and `paletteuse` for captioned output. The smooth recorder uses its own temporary Chrome profile and deletes it when the recording ends. It never uses your browser's profile.
 
 | Platform | Install the recorder dependencies | Support |
 | --- | --- | --- |
@@ -63,6 +63,17 @@ Run `node bin/gif-proof doctor` to check tool discovery. Set `ORCA_GIF_PROOF_CHR
 
 `start --url` opens headless Chrome with a temporary profile. Each `act` sends browser input and records the cursor, page and transitions. A labelled `snap` holds a key state for 1.6 seconds. At `finish`, FFmpeg encodes the action and holds into a 20 fps GIF, 960 pixels wide by default.
 
+### Your browser stays signed in
+
+A recording never shares your own browser profile, where a test account's sign-in would sign you out.
+
+- `start --url` uses a fresh temporary profile, deleted when the recorder stops.
+- `start --profile <name>` keeps a named profile under `~/.local/state/gif-proof/profiles/`, or under `$GIF_PROOF_STATE_DIR/profiles/` when that variable is set, for sign-ins that must survive. A state folder inside a browser's own profile folder is refused.
+- `start --steps --orca-profile new --url <page>` opens the recording's own Orca tab in a fresh isolated Orca profile. gif-proof closes the tab and deletes the profile at `finish` or `cancel`.
+- Orca stills refuse to record a tab in Orca's Default profile or in an imported profile. `--allow-default-profile` overrides that refusal and the named-profile check.
+
+To confirm a run left your session alone, note that you are signed in to a site in your browser or Orca's Default profile. Run a recording that signs a test account into the same site. Then reload your tab and check that you are still signed in as yourself.
+
 New projects keep recordings in `.gif-proofs/`. Existing projects can continue using `.orca/gif-proofs/` in place. Pass a path such as `--out ./walkthrough.gif` to create a shareable copy. [Storage selection](docs/map/tickets/06-storage-layout.md)
 
 ## Optional Orca panel
@@ -75,7 +86,7 @@ orca plugin install matercomus/gif-proof
 
 After the first tagged release appears in the community shop, use `orca plugin install matercomus.agent-gif-proof --catalog community`. Review the access Orca lists before using its approval command. The panel runs as a trusted worker and requests workspace read/write and agent read access. Open **GIF Proofs** in the sidebar. [Shop and development installation](docs/shop.md)
 
-Orca also provides `--worktree` selectors and capture of its own tab or window. Use `start --steps --source browser` to capture changed stills from the tab. On GNOME Wayland, `start --steps --video` uses the focused window or a screen fallback and can export an MP4 alongside the GIF. Ordinary browser walkthroughs use the standalone recorder.
+Orca also provides `--worktree` selectors and capture of its own tab or window. Use `start --steps --orca-profile new --url <page>` to capture changed stills from a tab in its own isolated profile. On GNOME Wayland, `start --steps --video` uses the focused window or a screen fallback and can export an MP4 alongside the GIF. Ordinary browser walkthroughs use the standalone recorder.
 
 ## Roadmap and contributing
 

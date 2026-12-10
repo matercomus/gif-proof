@@ -22,8 +22,8 @@ addEventListener('input',(e)=>{const n=e.target;if(!n||!n.getBoundingClientRect)
 let ev=[];try{ev=JSON.parse(sessionStorage.getItem(K)||'[]');sessionStorage.removeItem(K)}catch(_){}
 return JSON.stringify({w:innerWidth,h:innerHeight,now:Date.now(),ev});})()`
 
-export function pointerEvalArgs(root: string): string[] {
-  return ['eval', '--worktree', `path:${root}`, '--json', '--expression', POINTER_SCRIPT]
+export function pointerEvalArgs(root: string, page?: string): string[] {
+  return ['eval', ...(page ? ['--page', page] : []), '--worktree', `path:${root}`, '--json', '--expression', POINTER_SCRIPT]
 }
 
 type RawEvent = { k?: unknown; x?: unknown; y?: unknown; t?: unknown }

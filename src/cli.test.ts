@@ -366,3 +366,30 @@ test('start --video: falls back with one sentence and exit 0; status and doctor 
     await v.cleanup()
   }
 })
+
+test('profile options: --profile is for the smooth browser, --orca-profile opens its own Orca tab, and a Default-profile tab is refused', async () => {
+  const ok = (result: unknown) => ({ code: 0, stdout: JSON.stringify({ id: 'x', ok: true, result }), stderr: '' })
+  const t = await cli({
+    override: (c) => {
+      if (c.cmd !== 'orca' || c.args[0] !== 'tab') return undefined
+      if (c.args[1] === 'list') return ok({ tabs: [{ browserPageId: 'mine', profileId: 'default', active: true }] })
+      if (c.args[1] === 'profile' && c.args[2] === 'create') return ok({ profile: { id: 'fresh', scope: 'isolated' } })
+      if (c.args[1] === 'create') return ok({ browserPageId: 'own' })
+      return ok({})
+    },
+  })
+  try {
+    assert.equal((await t.call('start', '--steps', '--profile', 'buyer')).code, 2)
+    assert.equal((await t.call('start', '--orca-profile', '')).code, 2)
+    const refused = await t.call('start', '--manual')
+    assert.equal(refused.code, 2)
+    assert.match(refused.err, /"default" browser profile/)
+    assert.match(refused.err, /--orca-profile new/)
+    const own = await t.json('start', '--manual', '--orca-profile', 'new', '--url', 'https://example.test/')
+    assert.equal(own.code, 0)
+    assert.deepEqual(own.body.result.orcaTab, { pageId: 'own', profileId: 'fresh', ownsProfile: true })
+    assert.equal((await t.call('start', '--manual', '--force', '--allow-default-profile')).code, 0)
+  } finally {
+    await t.cleanup()
+  }
+})

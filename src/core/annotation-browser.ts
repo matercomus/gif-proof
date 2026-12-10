@@ -217,6 +217,7 @@ async function orca(env: CaptureEnv, args: string[]) {
 }
 
 async function activePage(env: CaptureEnv): Promise<string> {
+  if (env.page) return env.page
   const result = await orca(env, ['tab', 'current'])
   const page = (result.tab as { browserPageId?: unknown } | undefined)?.browserPageId
   if (typeof page !== 'string' || !page) throw new Error('No active browser page for annotation capture')

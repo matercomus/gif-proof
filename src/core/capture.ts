@@ -14,12 +14,14 @@ export type CaptureEnv = {
   orcaBin: string
   ffmpegBin: string
   pluginKey?: string
+  /** The Orca tab to record (`--page`); the worktree's active tab when absent. */
+  page?: string
   /** Sample the clock at acquisition, before validation/copy/conversion work. */
   acquired?: () => void
 }
 
-export function browserArgs(root: string): string[] {
-  return ['screenshot', '--worktree', `path:${root}`, '--json']
+export function browserArgs(root: string, page?: string): string[] {
+  return ['screenshot', ...(page ? ['--page', page] : []), '--worktree', `path:${root}`, '--json']
 }
 
 export function windowArgs(pluginKey: string, out: string): string[] {
@@ -70,7 +72,7 @@ async function isPng(file: string): Promise<boolean> {
 
 /** The worktree's active Orca browser tab, via `orca screenshot`, which saves a PNG and reports its path. */
 export async function captureBrowser(env: CaptureEnv, dest: string): Promise<CaptureOutcome> {
-  const reply = await orcaCall(env, browserArgs(env.root), 30_000)
+  const reply = await orcaCall(env, browserArgs(env.root, env.page), 30_000)
   if (!reply.ok) return reply
   const r = reply.result
   const path = [r.path, r.file, r.screenshotPath, r.filePath].find((v) => typeof v === 'string') as string | undefined

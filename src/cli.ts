@@ -47,8 +47,10 @@ const USAGE = `Record a browser walkthrough as a captioned GIF.
   gif-proof finish --out ./walkthrough.gif
 
 Record
-  start [--url <page>] [--annotations <json>] [--max-seconds <n>] [--force]
-      Open a temporary Chrome or Chromium profile. With no URL, start on a blank page.
+  start [--url <page>] [--profile <name>] [--annotations <json>] [--max-seconds <n>] [--force]
+      Open headless Chrome or Chromium with a fresh temporary profile, deleted when the
+      recording ends. With no URL, start on a blank page. --profile <name> keeps a named
+      profile in gif-proof's state folder instead, for sign-ins that must survive.
       --force discards the current recording and its frames.
   act goto <url> | click <selector> | hover <selector> | fill <selector> <text>
   act type <text> | press <key> | scroll <pixels|top|bottom|selector> | wait <ms>
@@ -65,6 +67,14 @@ Optional Orca stills and video
                 [--max-seconds <n>] [--annotations <json>] [--video] [--force]
   start --steps --manual        Capture only when you call snap.
       Drive the Orca tab or window while the recorder keeps changed frames.
+  start --steps --orca-profile new|<id> [--url <page>]
+      Open the recording's own Orca tab in a fresh isolated profile (new, deleted at the end)
+      or an isolated profile you made; every capture targets that tab.
+
+Browser profiles
+  A recording never uses your own browser profile, where a test sign-in would sign you out.
+  Orca stills refuse a tab in Orca's Default or an imported profile, and --profile refuses a
+  folder inside your browser's own profiles. --allow-default-profile on start overrides both.
       --video enables desktop video on GNOME Wayland and falls back to stills if unavailable.
   finish [--max-hold <seconds>] [--no-cursor] | finish --fps <n>
       Adjust still-frame timing and cursor rendering, or export at a fixed frame rate.
@@ -88,7 +98,7 @@ Exit codes: 0 success, 1 recording or export failure, 2 invalid input, 3 FFmpeg 
 type Spec = { flags: string[]; values: string[]; positional: number }
 const COMMON = { flags: ['json'], values: ['worktree'] }
 const SPECS: Record<string, Spec> = {
-  start: { flags: ['force', 'manual', 'video', 'steps'], values: ['annotations', 'interval', 'source', 'max-frames', 'max-seconds', 'url'], positional: 0 },
+  start: { flags: ['force', 'manual', 'video', 'steps', 'allow-default-profile'], values: ['annotations', 'interval', 'source', 'max-frames', 'max-seconds', 'url', 'profile', 'orca-profile'], positional: 0 },
   act: { flags: [], values: [], positional: -1 },
   record: { flags: [], values: ['session', 'root'], positional: 0 },
   snap: { flags: [], values: ['annotations', 'label', 'source', 'file'], positional: 0 },
@@ -263,14 +273,19 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
         const maxSeconds = num('max-seconds', 1)
         const video = a.flags.has('video')
         const url = a.values.get('url')
+        const profile = a.values.get('profile')
+        const orcaProfile = a.values.get('orca-profile')
+        const allowDefaultProfile = a.flags.has('allow-default-profile') || undefined
         // Smooth is the default; any stills option, or --steps, picks the old mode.
-        const steps = a.flags.has('steps') || manual || video || source !== undefined || interval !== undefined || maxFrames !== undefined
-        if (steps && url !== undefined) throw new UsageError('--url opens the smooth recording browser; --steps, --manual, --video, --source, --interval and --max-frames record the Orca tab')
+        const steps = a.flags.has('steps') || manual || video || source !== undefined || interval !== undefined || maxFrames !== undefined || orcaProfile !== undefined
+        if (steps && url !== undefined && orcaProfile === undefined) throw new UsageError('--url opens the smooth recording browser, or with --orca-profile the Orca tab; --steps, --manual, --video, --source, --interval and --max-frames record the worktree\'s Orca tab')
+        if (steps && profile !== undefined) throw new UsageError('--profile names the smooth recording browser\'s profile; for Orca stills use --orca-profile')
+        if (orcaProfile !== undefined && !orcaProfile.trim()) throw new UsageError('--orca-profile needs new or a profile id')
         if (!steps) {
-          const s = await store.start({ annotations, force: a.flags.has('force'), auto: true, maxSeconds, smooth: { url: url ?? null } })
+          const s = await store.start({ annotations, force: a.flags.has('force'), auto: true, maxSeconds, smooth: { url: url ?? null, profile: profile ?? null }, allowDefaultProfile })
           return ok(
             s,
-            `Recording ${s.id} in ${root}: smooth video of ${url ?? 'a blank page'} in a headless Chrome, up to 30 frames a second.\n` +
+            `Recording ${s.id} in ${root}: smooth video of ${url ?? 'a blank page'} in a headless Chrome (${s.smooth?.profile ? `profile "${s.smooth.profile}", kept` : 'temporary profile, deleted at the end'}), up to 30 frames a second.\n` +
               `Drive it with gif-proof act (goto, click, fill, type, press, hover, scroll, wait); each action shows a gliding cursor.\n` +
               `At a key moment, gif-proof snap --label "<what it shows>" holds that picture with its caption.\n` +
               `When done: gif-proof finish (stops the recorder and builds the GIF).`
@@ -288,6 +303,8 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
           maxFrames,
           maxSeconds,
           video: video || undefined,
+          ...(orcaProfile !== undefined && { orcaProfile: { profile: orcaProfile.trim(), url: url ?? null } }),
+          allowDefaultProfile,
         })
         if (manual) {
           return ok(s, `Recording ${s.id} in ${root}, manual: frames only on snap.\nNext: gif-proof snap --label "<what this step shows>" once per step, then gif-proof finish`)
@@ -404,6 +421,7 @@ export async function main(argv: string[], ioIn?: Partial<CliIo>): Promise<numbe
               url: stored.smooth?.url ?? null,
               annotations: stored.annotations ?? [],
               viewport: stored.smooth?.viewport,
+              profileDir: stored.smooth?.profile ? stored.smooth.profileDir : null,
               maxSeconds: settings.maxSeconds,
               signal: ctrl.signal,
               ready: (info) => store.smoothReady(sessionId, info),

@@ -10,6 +10,7 @@ import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { Annotation } from './annotations.ts'
 import { CdpSession, connectPage, launchChrome } from './cdp.ts'
+import { makeTempProfile, removeTempProfile } from './browser-profile.ts'
 import { pageScript } from './smooth-page.ts'
 
 /** The browser's viewport, CSS pixels at device scale 1, so screenshot pixels equal CSS pixels. */
@@ -52,10 +53,15 @@ export type SmoothRecordOptions = {
   url: string | null
   annotations: Annotation[]
   viewport?: { width: number; height: number }
+  /**
+   * A named persistent profile folder (`start --profile`), kept after the recording. When
+   * absent, the browser gets a fresh temporary profile, deleted when the recorder exits.
+   */
+  profileDir?: string | null
   maxSeconds: number
   signal: AbortSignal
-  /** Called once the browser answers, with its DevTools port and pid. */
-  ready: (info: { port: number; pid: number }) => Promise<void>
+  /** Called once the browser answers, with its DevTools port, pid and profile folder. */
+  ready: (info: { port: number; pid: number; profileDir: string }) => Promise<void>
   /** Whether the session is still the active one; polled twice a second. */
   stillActive: () => Promise<boolean>
   now?: () => number
@@ -69,7 +75,17 @@ export async function smoothRecord(o: SmoothRecordOptions): Promise<SmoothRecord
   const vp = o.viewport ?? SMOOTH_VIEWPORT
   const base = path.join(o.sdir, SMOOTH_DIR)
   await mkdir(path.join(base, RAW_DIR), { recursive: true })
-  const chrome = await launchChrome(o.chrome, path.join(base, 'profile'), vp)
+  // Never the person's own profile: a fresh temporary one, or a named one gif-proof owns.
+  const temp = !o.profileDir
+  const profileDir = o.profileDir ?? (await makeTempProfile(path.basename(o.sdir)))
+  if (!temp) await mkdir(profileDir, { recursive: true, mode: 0o700 })
+  let chrome: Awaited<ReturnType<typeof launchChrome>>
+  try {
+    chrome = await launchChrome(o.chrome, profileDir, vp)
+  } catch (err) {
+    if (temp) await removeTempProfile(profileDir)
+    throw err
+  }
   const kill = () => {
     try {
       chrome.child.kill('SIGKILL')
@@ -109,7 +125,7 @@ export async function smoothRecord(o: SmoothRecordOptions): Promise<SmoothRecord
       await cdp.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
     }
     await cdp.send('Page.startScreencast', { format: 'jpeg', quality: SCREENCAST_QUALITY, maxWidth: vp.width, maxHeight: vp.height, everyNthFrame: 1 })
-    await o.ready({ port: chrome.port, pid: chrome.child.pid ?? 0 })
+    await o.ready({ port: chrome.port, pid: chrome.child.pid ?? 0, profileDir })
     const started = now()
     let reason: SmoothRecordExit['reason'] = 'stopped'
     let gone = false
@@ -145,6 +161,15 @@ export async function smoothRecord(o: SmoothRecordOptions): Promise<SmoothRecord
     await sleep(200)
     kill()
     process.off('exit', kill)
+    if (temp) {
+      if (chrome.child.exitCode === null && chrome.child.signalCode === null) {
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 2000)
+          chrome.child.once('exit', () => (clearTimeout(t), r()))
+        })
+      }
+      await removeTempProfile(profileDir)
+    }
   }
 }
 
