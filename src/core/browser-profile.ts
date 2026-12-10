@@ -67,10 +67,13 @@ export function isSystemProfile(dir: string, env: Env = process.env, platform = 
 
 export class ProfileRefused extends Error {
   hint: string
-  constructor(message: string, hint: string) {
+  /** True when the profile could not be checked, rather than found to be the person's. */
+  unverified: boolean
+  constructor(message: string, hint: string, unverified = false) {
     super(message)
     this.name = 'ProfileRefused'
     this.hint = hint
+    this.unverified = unverified
   }
 }
 
@@ -114,7 +117,7 @@ export async function removeTempProfile(dir: string | null | undefined, tmp = os
 export type OrcaProfile = { id: string; scope: string; label: string }
 export type OrcaTab = { browserPageId: string; profileId: string | null; profileLabel?: string | null; active?: boolean; url?: string }
 
-type OrcaReply<T> = { ok: true; result: T } | { ok: false; reason: string }
+type OrcaReply<T> = { ok: true; result: T } | { ok: false; reason: string; code?: string }
 
 async function orcaJson<T>(run: Run, orcaBin: string, args: string[], cwd: string): Promise<OrcaReply<T>> {
   const res = await run(orcaBin, [...args, '--json'], { cwd, timeoutMs: 15_000 })
@@ -122,7 +125,7 @@ async function orcaJson<T>(run: Run, orcaBin: string, args: string[], cwd: strin
   try {
     const v = JSON.parse(res.stdout) as { ok?: boolean; result?: T; error?: { code?: string; message?: string } }
     if (v.ok && v.result) return { ok: true, result: v.result }
-    if (v.error) return { ok: false, reason: `${v.error.code ?? 'error'}: ${v.error.message ?? 'no message'}` }
+    if (v.error) return { ok: false, reason: `${v.error.code ?? 'error'}: ${v.error.message ?? 'no message'}`, code: v.error.code }
   } catch {}
   return { ok: false, reason: res.stderr.trim().split('\n').pop() || `exit code ${res.code}` }
 }
@@ -144,28 +147,61 @@ export async function listOrcaProfiles(run: Run, orcaBin: string, cwd: string): 
   return r.ok && Array.isArray(r.result.profiles) ? r.result.profiles : null
 }
 
-/** The worktree's active Orca tab, or null when there is none or Orca does not answer. */
-export async function activeOrcaTab(run: Run, orcaBin: string, root: string): Promise<OrcaTab | null> {
-  const r = await orcaJson<{ tabs?: OrcaTab[] }>(run, orcaBin, ['tab', 'list', '--worktree', `path:${root}`], root)
-  if (!r.ok || !Array.isArray(r.result.tabs)) return null
-  return r.result.tabs.find((t) => t.active) ?? null
+/** Orca's answer when the worktree, or the page asked for, has no tab: nothing to record. */
+const NO_TAB = new Set(['browser_no_tab', 'browser_tab_not_found'])
+
+function unverified(why: string): ProfileRefused {
+  return new ProfileRefused(
+    `Refusing to record the Orca tab: its browser profile could not be checked (${why}), and it may hold your own sign-ins.`,
+    `Retry once Orca answers \`orca tab list --json\`, record with --orca-profile new, or pass ${ALLOW_DEFAULT_FLAG}.`,
+    true
+  )
+}
+
+function personal(page: string, name: string): ProfileRefused {
+  return new ProfileRefused(
+    `Refusing to record the Orca tab ${page}: it uses the "${name}" browser profile, which holds your own sign-ins. Signing a test account in there signs you out.`,
+    `Record in a fresh isolated Orca profile with \`start --steps --orca-profile new --url <page>\`, move the tab with \`orca tab profile set\` to an isolated profile, or pass ${ALLOW_DEFAULT_FLAG} if the tab must stay where it is.`
+  )
 }
 
 /**
- * Throws ProfileRefused when the worktree's active Orca tab, the one a browser still records,
- * uses the Default or an imported profile. Passes when there is no tab or Orca does not
- * answer: then nothing of the person's browser can be recorded.
+ * Checks the Orca tab a browser capture is about to record: `page` when the session pinned
+ * one, else the worktree's active tab. Returns 'none' when there is no such tab (the capture
+ * then fails by itself), 'isolated' when it uses an isolated profile, and throws
+ * ProfileRefused when it uses the Default or an imported profile, or when its profile cannot
+ * be checked. `scopes` caches profile scopes across calls; a profile's scope never changes.
  */
-export async function assertIsolatedOrcaTab(run: Run, orcaBin: string, root: string): Promise<void> {
-  const tab = await activeOrcaTab(run, orcaBin, root)
-  if (!tab) return
-  const profiles = tab.profileId && tab.profileId !== 'default' ? await listOrcaProfiles(run, orcaBin, root) : null
-  if (!isPersonalOrcaProfile(tab.profileId, profiles)) return
-  const name = tab.profileLabel || tab.profileId || 'default'
-  throw new ProfileRefused(
-    `Refusing to record the Orca tab ${tab.browserPageId}: it uses the "${name}" browser profile, which holds your own sign-ins. Signing a test account in there signs you out.`,
-    `Record in a fresh isolated Orca profile with \`start --steps --orca-profile new --url <page>\`, move the tab with \`orca tab profile set\` to an isolated profile, or pass ${ALLOW_DEFAULT_FLAG} if the tab must stay where it is.`
-  )
+export async function checkOrcaTab(run: Run, orcaBin: string, root: string, page: string | null, scopes: Map<string, string> = new Map()): Promise<'none' | 'isolated'> {
+  let target: { page: string; profileId: string | null; label: string | null }
+  if (page) {
+    const r = await orcaJson<{ profileId?: string | null; profileLabel?: string | null }>(run, orcaBin, ['tab', 'profile', 'show', '--page', page, '--worktree', `path:${root}`], root)
+    if (!r.ok) {
+      if (r.code && NO_TAB.has(r.code)) return 'none'
+      throw unverified(r.reason)
+    }
+    target = { page, profileId: r.result.profileId ?? null, label: r.result.profileLabel ?? null }
+  } else {
+    const r = await orcaJson<{ tabs?: OrcaTab[] }>(run, orcaBin, ['tab', 'list', '--worktree', `path:${root}`], root)
+    if (!r.ok) {
+      if (r.code && NO_TAB.has(r.code)) return 'none'
+      throw unverified(r.reason)
+    }
+    if (!Array.isArray(r.result.tabs)) throw unverified('no tab list in the answer')
+    const tab = r.result.tabs.find((t) => t.active)
+    if (!tab) return 'none'
+    target = { page: tab.browserPageId, profileId: tab.profileId ?? null, label: tab.profileLabel ?? null }
+  }
+  if (!target.profileId || target.profileId === 'default') throw personal(target.page, target.label || 'Default')
+  if (!scopes.has(target.profileId)) {
+    const profiles = await listOrcaProfiles(run, orcaBin, root)
+    if (!profiles) throw unverified('`orca tab profile list` did not answer')
+    for (const p of profiles) scopes.set(p.id, p.scope)
+  }
+  const scope = scopes.get(target.profileId)
+  if (!scope) throw unverified(`profile ${target.profileId} is not in \`orca tab profile list\``)
+  if (scope !== 'isolated') throw personal(target.page, target.label || target.profileId)
+  return 'isolated'
 }
 
 export type OpenedOrcaTab = { pageId: string; profileId: string; ownsProfile: boolean }
@@ -185,6 +221,7 @@ export async function openOrcaTab(run: Run, orcaBin: string, root: string, o: { 
   } else {
     profileId = o.profile
     const profiles = await listOrcaProfiles(run, orcaBin, root)
+    if (!profiles && !o.allowDefault) throw unverified('`orca tab profile list` did not answer')
     if (profiles && profileId !== 'default' && !profiles.some((p) => p.id === profileId)) {
       throw new ProfileRefused(`No Orca browser profile ${profileId}`, 'List them with `orca tab profile list --json`, or pass --orca-profile new.')
     }

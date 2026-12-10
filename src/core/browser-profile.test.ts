@@ -15,7 +15,7 @@ import {
 } from './browser-profile.ts'
 import { createProofStore, ProofError, realRun } from './proof-store.ts'
 import { smoothRecord } from './smooth.ts'
-import { fakeRun, pngBytes, tempRoot, type Call } from './test-helpers.ts'
+import { fakeRun, pngBytes, tempRoot } from './test-helpers.ts'
 import type { RunResult } from './types.ts'
 
 const HOME = '/home/owner'
@@ -73,82 +73,122 @@ test("Orca's Default and imported profiles are personal; isolated ones are the a
   assert.ok(!isPersonalOrcaProfile('iso', profiles))
 })
 
-/** A fake Orca with one active tab in `profileId`, which records tab and profile calls. */
-function orcaWithTab(profileId: string | null | undefined, extra: (c: Call) => RunResult | undefined = () => undefined) {
+type FakeOrca = {
+  /** The active tab's profile; undefined for no tab. */
+  active: string | null | undefined
+  /** Profiles of tabs gif-proof opened, by page id; tests may move them. */
+  pages: Map<string, string>
+  /** Orca commands that answer an error instead, as `tab list` or `tab profile list`. */
+  failing: Set<string>
+}
+
+/** A fake Orca whose tabs and profiles a test can change mid-recording. */
+function fakeOrca(active: string | null | undefined) {
+  const state: FakeOrca = { active, pages: new Map(), failing: new Set() }
   const profiles = [
     { id: 'default', scope: 'default', label: 'Default' },
     { id: 'imp', scope: 'imported', label: 'From Chrome' },
     { id: 'iso', scope: 'isolated', label: 'Buyer' },
   ]
-  let shotFile = ''
-  return fakeRun({
+  const err = (code: string): RunResult => ({ code: 1, stdout: JSON.stringify({ id: 'x', ok: false, error: { code, message: code } }), stderr: '' })
+  const f = fakeRun({
     override: async (c) => {
       if (c.cmd !== 'orca') return undefined
-      const custom = extra(c)
-      if (custom) return custom
-      const [a, b] = c.args
-      if (a === 'tab' && b === 'list') return okJson({ tabs: profileId === undefined ? [] : [{ browserPageId: 'page-1', profileId, profileLabel: profiles.find((p) => p.id === profileId)?.label ?? null, active: true }] })
-      if (a === 'tab' && b === 'profile' && c.args[2] === 'list') return okJson({ profiles })
-      if (a === 'tab' && b === 'profile' && c.args[2] === 'create') return okJson({ profile: { id: 'fresh', scope: 'isolated', label: c.args[c.args.indexOf('--label') + 1] } })
-      if (a === 'tab' && b === 'profile' && c.args[2] === 'delete') return okJson({ deleted: true })
-      if (a === 'tab' && b === 'create') return okJson({ browserPageId: 'own-page' })
+      const [a, b, sub] = c.args
+      const name = [a, b, b === 'profile' ? sub : ''].filter(Boolean).join(' ')
+      if (state.failing.has(name)) return err('runtime_unavailable')
+      if (a === 'tab' && b === 'list') return okJson({ tabs: state.active === undefined ? [] : [{ browserPageId: 'page-1', profileId: state.active, profileLabel: profiles.find((p) => p.id === state.active)?.label ?? null, active: true }] })
+      if (a === 'tab' && b === 'profile' && sub === 'list') return okJson({ profiles })
+      if (a === 'tab' && b === 'profile' && sub === 'show') {
+        const page = c.args[c.args.indexOf('--page') + 1]
+        return state.pages.has(page) ? okJson({ profileId: state.pages.get(page) }) : err('browser_tab_not_found')
+      }
+      if (a === 'tab' && b === 'profile' && sub === 'create') {
+        profiles.push({ id: 'fresh', scope: 'isolated', label: c.args[c.args.indexOf('--label') + 1] })
+        return okJson({ profile: { id: 'fresh', scope: 'isolated' } })
+      }
+      if (a === 'tab' && b === 'profile' && sub === 'delete') return okJson({ deleted: true })
+      if (a === 'tab' && b === 'create') {
+        state.pages.set('own-page', c.args[c.args.indexOf('--profile') + 1])
+        return okJson({ browserPageId: 'own-page' })
+      }
       if (a === 'tab' && b === 'close') return okJson({ closed: true })
       if (a === 'screenshot') {
-        shotFile = path.join(tmpdir(), `fake-profile-shot-${process.pid}-${Math.random().toString(16).slice(2)}.png`)
-        await writeFile(shotFile, pngBytes(800, 600))
-        return okJson({ path: shotFile })
+        const file = path.join(tmpdir(), `fake-profile-shot-${process.pid}-${Math.random().toString(16).slice(2)}.png`)
+        await writeFile(file, pngBytes(800, 600))
+        return okJson({ path: file })
       }
       return undefined
     },
   })
+  return { ...f, state }
 }
 
-async function storeFor(f: ReturnType<typeof fakeRun>) {
+async function storeFor(f: { run: ReturnType<typeof fakeRun>['run'] }) {
   const t = await tempRoot()
   const store = createProofStore({ root: t.root, run: f.run, now: () => Date.now(), ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
   return { ...t, store }
 }
 
-test("Orca stills refuse a tab in Orca's Default profile unless --allow-default-profile is passed", async () => {
+const refusedPersonal = (e: ProofError) => e.code === 'invalid' && /holds your own sign-ins/.test(e.message)
+const refusedUnchecked = (e: ProofError) => e.code === 'invalid' && /could not be checked/.test(e.message)
+
+test("Orca stills refuse a tab in Orca's Default or an imported profile unless --allow-default-profile is passed", async () => {
   for (const profileId of ['default', null, 'imp']) {
-    const f = orcaWithTab(profileId)
+    const f = fakeOrca(profileId)
     const t = await storeFor(f)
     try {
-      await assert.rejects(t.store.start(), (e: ProofError) => e.code === 'invalid' && /holds your own sign-ins/.test(e.message) && /--orca-profile new/.test(e.hint ?? ''))
+      await assert.rejects(t.store.start(), (e: ProofError) => refusedPersonal(e) && /--orca-profile new/.test(e.hint ?? ''))
       assert.equal(await t.store.active(), null, 'no session is left behind')
       const s = await t.store.start({ allowDefaultProfile: true })
       assert.equal(s.allowDefaultProfile, true)
-      const r = await t.store.snap({ label: 'allowed' })
-      assert.equal(r.frame.source, 'browser')
+      assert.equal((await t.store.snap({ label: 'allowed' })).frame.source, 'browser')
+      assert.ok((await t.store.autoSnap()).frame, 'the recorder may record it too')
     } finally {
       await t.cleanup()
     }
   }
 })
 
-test('Orca stills record a tab in an isolated profile, and a snap rechecks the active tab', async () => {
-  let profile: string = 'iso'
-  const g = orcaWithTab('iso')
-  const run: typeof g.run = (cmd, args, opts) => {
-    if (cmd === 'orca' && args[0] === 'tab' && args[1] === 'list') {
-      return Promise.resolve(okJson({ tabs: [{ browserPageId: 'page-1', profileId: profile, active: true }] }))
-    }
-    return g.run(cmd, args, opts)
-  }
-  const t = await storeFor({ ...g, run })
+test('every capture rechecks the tab: manual snaps, recorder ticks and the pointer stop once it is in Default', async () => {
+  const f = fakeOrca('iso')
+  const t = await storeFor(f)
   try {
     await t.store.start()
     assert.equal((await t.store.snap({ label: 'isolated' })).frame.source, 'browser')
-    profile = 'default'
-    await assert.rejects(t.store.snap({ label: 'now default' }), /holds your own sign-ins/)
+    assert.ok((await t.store.autoSnap()).frame)
+    f.state.active = 'default'
+    await assert.rejects(t.store.snap({ label: 'now default' }), refusedPersonal)
+    await assert.rejects(t.store.autoSnap(), refusedPersonal)
+    const session = (await t.store.active())!
+    const evals = () => f.of('orca').filter((c) => c.args[0] === 'eval').length
+    const before = evals()
+    assert.equal(await t.store.pollPointer(session.id), 0)
+    assert.equal(evals(), before, 'no script runs in a Default-profile page')
     assert.equal((await t.store.snap({ source: 'window', label: 'window is fine' })).frame.source, 'window')
   } finally {
     await t.cleanup()
   }
 })
 
+test('a tab whose profile cannot be checked is not recorded', async () => {
+  for (const failing of ['tab list', 'tab profile list']) {
+    const f = fakeOrca('iso')
+    const t = await storeFor(f)
+    try {
+      f.state.failing.add(failing)
+      await t.store.start() // a session of supplied images needs no Orca
+      await assert.rejects(t.store.snap({ label: 'unchecked' }), refusedUnchecked)
+      await assert.rejects(t.store.autoSnap(), refusedUnchecked)
+      assert.equal(f.of('orca').filter((c) => c.args[0] === 'screenshot').length, 0, failing)
+    } finally {
+      await t.cleanup()
+    }
+  }
+})
+
 test('--orca-profile new opens its own tab in a fresh isolated profile, records only it, and removes both at the end', async () => {
-  const f = orcaWithTab('default')
+  const f = fakeOrca('default')
   const t = await storeFor(f)
   try {
     const s = await t.store.start({ orcaProfile: { profile: 'new', url: 'https://example.test/' } })
@@ -159,8 +199,14 @@ test('--orca-profile new opens its own tab in a fresh isolated profile, records 
     assert.equal(create[create.indexOf('--url') + 1], 'https://example.test/')
     assert.ok(!orca().some((a) => a[0] === 'tab' && a[1] === 'list'), 'the Default-profile tab is never inspected or recorded')
     await t.store.snap({ label: 'own tab' })
-    const shot = orca().find((a) => a[0] === 'screenshot')!
-    assert.equal(shot[shot.indexOf('--page') + 1], 'own-page')
+    await t.store.autoSnap()
+    const shots = orca().filter((a) => a[0] === 'screenshot')
+    assert.equal(shots.length, 2)
+    for (const shot of shots) assert.equal(shot[shot.indexOf('--page') + 1], 'own-page')
+    // The pinned tab moved to Default after start: refused like any other.
+    f.state.pages.set('own-page', 'default')
+    await assert.rejects(t.store.snap({ label: 'moved' }), refusedPersonal)
+    await assert.rejects(t.store.autoSnap(), refusedPersonal)
     await t.store.cancel()
     assert.ok(orca().some((a) => a[0] === 'tab' && a[1] === 'close' && a.includes('own-page')))
     assert.ok(orca().some((a) => a[0] === 'tab' && a[1] === 'profile' && a[2] === 'delete' && a.includes('fresh')))
@@ -169,14 +215,17 @@ test('--orca-profile new opens its own tab in a fresh isolated profile, records 
   }
 })
 
-test('--orca-profile with an existing profile keeps it, and refuses Default or imported ones', async () => {
-  const f = orcaWithTab(null)
+test('--orca-profile with an existing profile keeps it, and refuses Default, imported or unchecked ones', async () => {
+  const f = fakeOrca(null)
   const t = await storeFor(f)
   try {
     for (const id of ['default', 'imp']) {
       await assert.rejects(t.store.start({ orcaProfile: { profile: id } }), (e: ProofError) => e.code === 'invalid' && /own sign-ins/.test(e.message))
     }
     await assert.rejects(t.store.start({ orcaProfile: { profile: 'nope' } }), /No Orca browser profile nope/)
+    f.state.failing.add('tab profile list')
+    await assert.rejects(t.store.start({ orcaProfile: { profile: 'iso' } }), refusedUnchecked)
+    f.state.failing.clear()
     const s = await t.store.start({ orcaProfile: { profile: 'iso' } })
     assert.deepEqual(s.orcaTab, { pageId: 'own-page', profileId: 'iso', ownsProfile: false })
     await t.store.cancel()

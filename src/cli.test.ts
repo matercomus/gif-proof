@@ -383,7 +383,7 @@ test('profile options: --profile is for the smooth browser, --orca-profile opens
     assert.equal((await t.call('start', '--orca-profile', '')).code, 2)
     const refused = await t.call('start', '--manual')
     assert.equal(refused.code, 2)
-    assert.match(refused.err, /"default" browser profile/)
+    assert.match(refused.err, /"Default" browser profile/)
     assert.match(refused.err, /--orca-profile new/)
     const own = await t.json('start', '--manual', '--orca-profile', 'new', '--url', 'https://example.test/')
     assert.equal(own.code, 0)

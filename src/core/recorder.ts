@@ -94,6 +94,7 @@ export async function recordLoop(o: RecordLoopOptions): Promise<RecordExit> {
   let kept = 0
   let failures = 0
   let lastError = ''
+  let refusal: string | null = null
   let ended = false
   let failedOut = false
   let sessionGone = false
@@ -116,6 +117,8 @@ export async function recordLoop(o: RecordLoopOptions): Promise<RecordExit> {
         }
         failures++
         lastError = (err as Error)?.message ?? String(err)
+        // A browser-profile refusal: the tab is in the person's own profile, or unchecked.
+        refusal = (err as { code?: string }).code === 'invalid' && /^Refusing to record/.test(lastError) ? lastError : null
         if (failures >= maxFailures) failedOut = true
       }
     ).finally(() => inFlight.delete(p))
@@ -141,7 +144,8 @@ export async function recordLoop(o: RecordLoopOptions): Promise<RecordExit> {
     await Promise.all([...inFlight])
     await pointerLoop.catch(() => {})
     if (reason !== 'session_ended') {
-      await markRecorderStopped(dir, o.sessionId, reason, stopReason(reason, o.settings), now()).catch(() => {})
+      const why = reason === 'capture_failed' && refusal ? refusal : stopReason(reason, o.settings)
+      await markRecorderStopped(dir, o.sessionId, reason, why, now()).catch(() => {})
     }
     // Stopped by itself: end the screen recording too (it saves on SIGTERM), so it does not run
     // on for up to maxSeconds. `stopped` is finish, cancel or start --force, which handle video.

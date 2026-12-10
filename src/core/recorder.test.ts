@@ -95,13 +95,13 @@ test('autoSnap keeps the first frame, drops an unchanged one, keeps a changed on
     assert.equal(r1.frame?.auto, true)
     assert.equal(r1.frame?.source, 'browser')
     next = shot(MIN_CELLS - 1) // a caret blink
-    const pageCalls = t.calls.filter(c => c.cmd === 'orca' && c.args[0] === 'tab').length
+    const pageCalls = t.calls.filter(c => c.cmd === 'orca' && c.args[0] === 'tab' && c.args[1] === 'current').length
     const sessionFile = path.join(t.store.dir, session.id, 'session.json')
     const inode = (await stat(sessionFile)).ino
     const r2 = await t.store.autoSnap()
     assert.equal(r2.frame, null)
     assert.equal(r2.session.frames.length, 1)
-    assert.equal(t.calls.filter(c => c.cmd === 'orca' && c.args[0] === 'tab').length, pageCalls, 'dedup skips page query')
+    assert.equal(t.calls.filter(c => c.cmd === 'orca' && c.args[0] === 'tab' && c.args[1] === 'current').length, pageCalls, 'dedup skips page query')
     assert.equal((await stat(sessionFile)).ino, inode, 'dedup does not rewrite session metadata')
     next = shot(MIN_CELLS + 20) // a toast
     const r3 = await t.store.autoSnap()
@@ -367,6 +367,22 @@ test('loop: 5 failed captures in a row stop it and record why; a success resets 
   }
 })
 
+test('loop: a recorder refused a personal-profile tab stops and says why', async () => {
+  const t = await setup()
+  try {
+    const s = await t.store.start()
+    const h = loopHarness()
+    const why = 'Refusing to record the Orca tab p1: it uses the "Default" browser profile, which holds your own sign-ins.'
+    const exit = await recordLoop({ store: t.store, sessionId: s.id, settings, now: h.now, sleep: h.sleep, signal: h.ctrl.signal, overlap: 1, pointer: null, tick: async () => {
+      throw new ProofError('invalid', why)
+    } })
+    assert.equal(exit.reason, 'capture_failed')
+    assert.equal((await t.store.active())?.recorderStopped?.reason, why)
+  } finally {
+    await t.cleanup()
+  }
+})
+
 // ------------------------------------------------------------- overlap and ordering
 
 const okShot = (file: string) => ({ code: 0, stdout: JSON.stringify({ id: 'x', ok: true, result: { format: 'png', path: file } }), stderr: '' })
@@ -440,14 +456,14 @@ test('overlap three: unchanged pictures drop while earlier requests are still ac
     assert.ok((await b).frame)
     const meta = path.join(t.store.dir, session.id, 'session.json')
     const inode = (await stat(meta)).ino
-    const pageCalls = t.calls.filter(call => call.cmd === 'orca' && call.args[0] === 'tab').length
+    const pageCalls = t.calls.filter(call => call.cmd === 'orca' && call.args[0] === 'tab' && call.args[1] === 'current').length
     t.release[2].release()
     assert.equal((await c).frame, null, 'an unacquired pending request is not a prior picture')
     t.release[0].release()
     assert.equal((await a).frame, null)
     assert.equal((await t.store.active())!.frames.length, 1)
     assert.equal((await stat(meta)).ino, inode)
-    assert.equal(t.calls.filter(call => call.cmd === 'orca' && call.args[0] === 'tab').length, pageCalls)
+    assert.equal(t.calls.filter(call => call.cmd === 'orca' && call.args[0] === 'tab' && call.args[1] === 'current').length, pageCalls)
     assert.equal((await t.store.finish({ cursor: false })).durationMs, 2000, 'a static image keeps its nominal final hold')
   } finally {
     await t.cleanup()

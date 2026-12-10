@@ -77,7 +77,7 @@ import { parsePointerReply, pointerEvalArgs, thinPointer } from './pointer.ts'
 import { detectScreencast, locate, renderScreencast, startScreencast, stopScreencast, type MediaInfo, type ScreencastHandle } from './screencast.ts'
 import { cutRange, locateMoments, sentence, videoCaptions } from './video.ts'
 import { findChrome } from './cdp.ts'
-import { assertIsolatedOrcaTab, closeOrcaTab, namedProfileDir, openOrcaTab, ProfileRefused, removeTempProfile } from './browser-profile.ts'
+import { checkOrcaTab, closeOrcaTab, namedProfileDir, openOrcaTab, ProfileRefused, removeTempProfile } from './browser-profile.ts'
 import { defaultOrcaBin } from './runtime.ts'
 import { resolveProofDir } from './storage.ts'
 import {
@@ -418,13 +418,25 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   let recordingPage: string | null = null
   const sessionDir = (id: string) => path.join(dir, id)
 
-  /** Refuses to record an Orca tab that uses the person's own profile; see browser-profile.ts. */
-  async function guardOrcaTab(): Promise<void> {
-    if (opts.allowDefaultProfile) return
+  /** Set from the session being captured: `--allow-default-profile` was passed at start. */
+  let allowPersonal = false
+  const profileScopes = new Map<string, string>()
+
+  /**
+   * Refuses to record an Orca tab that uses the person's own profile, or whose profile cannot
+   * be checked; see browser-profile.ts. Runs before every browser capture. At `start`
+   * (`lenient`), only a tab found to be personal is refused: a session of supplied images
+   * needs no Orca, and every capture checks again.
+   */
+  async function guardOrcaTab(lenient = false): Promise<void> {
+    if (opts.allowDefaultProfile || allowPersonal) return
     try {
-      await assertIsolatedOrcaTab(run, orcaBin, root)
+      await checkOrcaTab(run, orcaBin, root, recordingPage, profileScopes)
     } catch (err) {
-      if (err instanceof ProfileRefused) throw new ProofError('invalid', err.message, err.hint)
+      if (err instanceof ProfileRefused) {
+        if (lenient && err.unverified) return
+        throw new ProofError('invalid', err.message, err.hint)
+      }
       throw err
     }
   }
@@ -628,7 +640,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       }
     }
     // Orca stills record the worktree's active tab unless the session opens its own.
-    if (!smooth && !o.orcaProfile && !o.allowDefaultProfile && o.source !== 'window') await guardOrcaTab()
+    if (!smooth && !o.orcaProfile && !o.allowDefaultProfile && o.source !== 'window') await guardOrcaTab(true)
     const annotations = o.annotations && parseAnnotations(o.annotations)
     if (annotations && o.video) throw new ProofError('invalid', 'Annotations require still-frame capture. Start without --video.')
     if (o.source === 'window' && annotations?.some(a => a.selector)) throw new ProofError('invalid', 'Selector annotations require a browser tab')
@@ -861,6 +873,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   /** Captures into `dest` from one concrete source. */
   async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined, acquired?: () => void): Promise<CaptureOutcome> {
+    // A refusal is thrown, not returned: `auto` must not fall back to the window around it.
+    if (source === 'browser') await guardOrcaTab()
     const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired, ...(recordingPage && { page: recordingPage }) }
     try {
       if (source === 'browser') return await captureBrowser(env, dest)
@@ -895,6 +909,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     try {
       if (annotations.some(a => a.selector)) {
         if (source !== 'auto' && source !== 'browser') throw new ProofError('invalid', 'Selector annotations require a browser tab')
+        await guardOrcaTab()
         const at = await captureAnnotatedBrowser(env, dest, annotations, sample, acquired)
         return { source: 'browser' as const, at }
       }
@@ -1126,7 +1141,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const annotations = [...(session.annotations ?? []), ...step]
     const effectiveSource = source === 'auto' && session.annotationSource ? session.annotationSource : source
     recordingPage = session.orcaTab?.pageId ?? null
-    if ((effectiveSource === 'auto' || effectiveSource === 'browser') && !recordingPage && !session.allowDefaultProfile) await guardOrcaTab()
+    allowPersonal = session.allowDefaultProfile === true
     if (session.captureMode === 'automatic' && session.annotations?.some(a => a.kind === 'redact') &&
         effectiveSource !== session.annotationSource) {
       throw new ProofError('invalid', 'Use the recording source for this redacted session so the mask stays in its coordinate space')
@@ -1172,6 +1187,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       const source = o.source ?? stored.recorder?.source ?? 'auto'
       if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
       recordingPage = stored.orcaTab?.pageId ?? null
+      allowPersonal = stored.allowDefaultProfile === true
       scratch = await captureScratch()
       const tmp = path.join(scratch, 'capture.png')
       const captureDir = scratch
@@ -1208,7 +1224,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   /** Drains the page's pointer events into session.json. Silent on any failure: no data, no error. */
   async function pollPointer(sessionId: string): Promise<number> {
     try {
-      if (recordingPage === null) recordingPage = (await readSession(sessionId))?.orcaTab?.pageId ?? null
+      const stored = await readSession(sessionId)
+      recordingPage = stored?.orcaTab?.pageId ?? null
+      allowPersonal = stored?.allowDefaultProfile === true
+      // The pointer script runs in the page: only in a tab a capture may record.
+      await guardOrcaTab()
       const sentAt = now()
       const res = await run(orcaBin, pointerEvalArgs(root, recordingPage ?? undefined), { cwd: root, timeoutMs: 5_000 })
       const gotAt = now()
