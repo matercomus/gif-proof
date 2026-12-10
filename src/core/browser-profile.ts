@@ -168,11 +168,12 @@ function personal(page: string, name: string): ProfileRefused {
 /**
  * Checks the Orca tab a browser capture is about to record: `page` when the session pinned
  * one, else the worktree's active tab. Returns 'none' when there is no such tab (the capture
- * then fails by itself), 'isolated' when it uses an isolated profile, and throws
+ * then fails by itself), or the checked tab's page id, which the capture must then target so
+ * a tab switch in between cannot change what it records. Throws
  * ProfileRefused when it uses the Default or an imported profile, or when its profile cannot
  * be checked. `scopes` caches profile scopes across calls; a profile's scope never changes.
  */
-export async function checkOrcaTab(run: Run, orcaBin: string, root: string, page: string | null, scopes: Map<string, string> = new Map()): Promise<'none' | 'isolated'> {
+export async function checkOrcaTab(run: Run, orcaBin: string, root: string, page: string | null, scopes: Map<string, string> = new Map()): Promise<{ page: string } | 'none'> {
   let target: { page: string; profileId: string | null; label: string | null }
   if (page) {
     const r = await orcaJson<{ profileId?: string | null; profileLabel?: string | null }>(run, orcaBin, ['tab', 'profile', 'show', '--page', page, '--worktree', `path:${root}`], root)
@@ -201,7 +202,7 @@ export async function checkOrcaTab(run: Run, orcaBin: string, root: string, page
   const scope = scopes.get(target.profileId)
   if (!scope) throw unverified(`profile ${target.profileId} is not in \`orca tab profile list\``)
   if (scope !== 'isolated') throw personal(target.page, target.label || target.profileId)
-  return 'isolated'
+  return { page: target.page }
 }
 
 export type OpenedOrcaTab = { pageId: string; profileId: string; ownsProfile: boolean }

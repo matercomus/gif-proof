@@ -428,13 +428,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
    * (`lenient`), only a tab found to be personal is refused: a session of supplied images
    * needs no Orca, and every capture checks again.
    */
-  async function guardOrcaTab(lenient = false): Promise<void> {
-    if (opts.allowDefaultProfile || allowPersonal) return
+  async function guardOrcaTab(lenient = false): Promise<string | undefined> {
+    if (opts.allowDefaultProfile || allowPersonal) return recordingPage ?? undefined
     try {
-      await checkOrcaTab(run, orcaBin, root, recordingPage, profileScopes)
+      const r = await checkOrcaTab(run, orcaBin, root, recordingPage, profileScopes)
+      return r === 'none' ? recordingPage ?? undefined : r.page
     } catch (err) {
       if (err instanceof ProfileRefused) {
-        if (lenient && err.unverified) return
+        if (lenient && err.unverified) return undefined
         throw new ProofError('invalid', err.message, err.hint)
       }
       throw err
@@ -874,8 +875,9 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   /** Captures into `dest` from one concrete source. */
   async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined, acquired?: () => void): Promise<CaptureOutcome> {
     // A refusal is thrown, not returned: `auto` must not fall back to the window around it.
-    if (source === 'browser') await guardOrcaTab()
-    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired, ...(recordingPage && { page: recordingPage }) }
+    // The capture targets the page that was checked, never whichever tab is active by then.
+    const page = source === 'browser' ? await guardOrcaTab() : undefined
+    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired, ...(page && { page }) }
     try {
       if (source === 'browser') return await captureBrowser(env, dest)
       if (source === 'window') return await captureWindow(env, dest)
@@ -909,8 +911,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     try {
       if (annotations.some(a => a.selector)) {
         if (source !== 'auto' && source !== 'browser') throw new ProofError('invalid', 'Selector annotations require a browser tab')
-        await guardOrcaTab()
-        const at = await captureAnnotatedBrowser(env, dest, annotations, sample, acquired)
+        const page = await guardOrcaTab()
+        const at = await captureAnnotatedBrowser({ ...env, ...(page && { page }) }, dest, annotations, sample, acquired)
         return { source: 'browser' as const, at }
       }
       let at: number | undefined
@@ -1228,9 +1230,9 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       recordingPage = stored?.orcaTab?.pageId ?? null
       allowPersonal = stored?.allowDefaultProfile === true
       // The pointer script runs in the page: only in a tab a capture may record.
-      await guardOrcaTab()
+      const page = await guardOrcaTab()
       const sentAt = now()
-      const res = await run(orcaBin, pointerEvalArgs(root, recordingPage ?? undefined), { cwd: root, timeoutMs: 5_000 })
+      const res = await run(orcaBin, pointerEvalArgs(root, page), { cwd: root, timeoutMs: 5_000 })
       const gotAt = now()
       if (res.code !== 0) return 0
       const events = parsePointerReply(res.stdout, sentAt, gotAt)

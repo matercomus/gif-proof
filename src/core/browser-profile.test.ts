@@ -171,6 +171,31 @@ test('every capture rechecks the tab: manual snaps, recorder ticks and the point
   }
 })
 
+test('a capture targets the tab it checked, so switching to a Default tab in between records nothing of it', async () => {
+  const f = fakeOrca('iso')
+  const t = await storeFor(f)
+  try {
+    const session = await t.store.start()
+    // Right after each check, the person switches to a Default-profile tab.
+    const run = f.run
+    const switching: typeof run = async (cmd, args, opts) => {
+      const r = await run(cmd, args, opts)
+      if (cmd === 'orca' && args[0] === 'tab' && args[1] === 'list') f.state.active = 'default'
+      return r
+    }
+    const t2 = createProofStore({ root: t.root, run: switching, now: () => Date.now(), ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+    for (const go of [() => t2.snap({ label: 'checked' }), () => t2.autoSnap(), () => t2.pollPointer(session.id)]) {
+      f.state.active = 'iso'
+      await go()
+    }
+    const targeted = f.of('orca').filter((c) => c.args[0] === 'screenshot' || c.args[0] === 'eval')
+    assert.equal(targeted.length, 3)
+    for (const c of targeted) assert.equal(c.args[c.args.indexOf('--page') + 1], 'page-1', c.args[0])
+  } finally {
+    await t.cleanup()
+  }
+})
+
 test('a tab whose profile cannot be checked is not recorded', async () => {
   for (const failing of ['tab list', 'tab profile list']) {
     const f = fakeOrca('iso')
