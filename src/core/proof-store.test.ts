@@ -214,7 +214,7 @@ test('auto: browser first and its PNG is moved in', async () => {
     await store.start()
     const r = await store.snap({ caption: false })
     assert.equal(r.frame.source, 'browser')
-    assert.deepEqual(f.of('orca').map((c) => c.args), [['screenshot', '--worktree', `path:${t2.root}`, '--json']])
+    assert.deepEqual(f.of('orca').filter((c) => c.args[0] !== 'tab').map((c) => c.args), [['screenshot', '--page', 'p1', '--worktree', `path:${t2.root}`, '--json']])
     assert.ok(!existsSync(shot), 'Orca screenshot moved, not left behind')
     assert.deepEqual(pngSize(await readFile(path.join(store.dir, r.session.id, 'frame-001.png'))), { width: 1000, height: 600 })
   } finally {
@@ -228,13 +228,13 @@ test('auto: falls back to window when the browser has no tab', async () => {
     await t.store.start()
     const r = await t.store.snap({ label: 'terminal' })
     assert.equal(r.frame.source, 'window')
-    const orca = t.of('orca').map((c) => c.args)
-    assert.equal(orca[0][0], 'screenshot')
-    assert.deepEqual(orca[1].slice(0, 5), ['plugin', 'shot', 'local.agent-gif-proof', '--window', '--out'])
-    const relative = path.relative(t.store.dir, orca[1][5]).split(path.sep)
+    // No tab to check, so no browser screenshot is even tried.
+    const orca = t.of('orca').map((c) => c.args).filter((a) => a[0] !== 'tab')
+    assert.deepEqual(orca[0].slice(0, 5), ['plugin', 'shot', 'local.agent-gif-proof', '--window', '--out'])
+    const relative = path.relative(t.store.dir, orca[0][5]).split(path.sep)
     assert.match(relative[0], new RegExp(`^\\.capture-${process.pid}-[A-Za-z0-9]{6}$`))
     assert.deepEqual(relative.slice(1), ['capture.png'])
-    assert.equal(orca[1][6], '--json')
+    assert.equal(orca[0][6], '--json')
   } finally {
     await t.cleanup()
   }

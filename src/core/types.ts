@@ -88,6 +88,14 @@ export type Session = {
   video: VideoRecording | null
   /** Why video was asked for and is not recording; absent when it records or was not asked for. */
   videoUnavailable?: string
+  /**
+   * Orca stills with `--orca-profile`: the tab gif-proof opened for the recording, which every
+   * browser capture targets. Closed at finish or cancel; the profile is deleted when
+   * gif-proof made it.
+   */
+  orcaTab?: { pageId: string; profileId: string; ownsProfile: boolean } | null
+  /** Set by `--allow-default-profile`: browser captures may record a tab in a personal profile. */
+  allowDefaultProfile?: boolean
 }
 /** `stopped` is a signal from outside; the other three are the recorder giving up by itself. */
 export type VideoRecording = {
@@ -108,6 +116,14 @@ export type SmoothState = {
   viewport: { width: number; height: number }
   port: number | null
   chromePid: number | null
+  /**
+   * The recording browser's profile folder. A named profile (`start --profile <name>`) is set
+   * at start and kept; otherwise the recorder makes a fresh temporary one, reports it when
+   * the browser answers, and it is deleted when the recorder stops.
+   */
+  profileDir?: string | null
+  /** The `--profile` name, or null for a temporary profile. */
+  profile?: string | null
 }
 export type RecorderStopCode = 'max_frames' | 'max_seconds' | 'capture_failed' | 'stopped'
 export type PointerEvent = {
@@ -213,7 +229,17 @@ export type StartOptions = {
    * second, driven with `act`. Needs `auto`. `url` is opened first. When no Chrome is found,
    * start fails with `invalid` and says so.
    */
-  smooth?: { url?: string | null }
+  smooth?: { url?: string | null; profile?: string | null }
+  /**
+   * Orca stills: open the recording's own tab at `url` in an Orca profile, `new` for a fresh
+   * isolated one deleted at the end, or the id of an isolated profile to keep.
+   */
+  orcaProfile?: { profile: string; url?: string | null }
+  /**
+   * Allow the recording to use the person's own browser profile: Orca's Default or an
+   * imported profile, or a named profile inside their browser's folder. Default false.
+   */
+  allowDefaultProfile?: boolean
   /** Recorder settings. Defaults: 250 ms (minimum 100), `auto`, 600 frames, 600 s. */
   intervalMs?: number
   source?: CaptureSource
@@ -261,6 +287,11 @@ export type FinishOptions = {
 export type ProofStoreOptions = {
   /** Absolute project root; proofs use `.gif-proofs/`, or existing `.orca/gif-proofs/`. */
   root: string
+  /**
+   * Every session may record an Orca tab in a personal profile, as `allowDefaultProfile` on
+   * start. For the Orca panel, which a person drives; agents use the CLI, which keeps the check.
+   */
+  allowDefaultProfile?: boolean
   run?: Run
   now?: () => number
   /** Commands to call. Orca uses its session CLI or the platform's installed command. */

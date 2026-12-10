@@ -181,7 +181,9 @@ export function createWorker(deps: WorkerDeps) {
     let store = stores.get(key)
     if (!store) {
       store = loadModule().then((mod) => {
-        const opts: ProofStoreOptions = { root }
+        // The panel's buttons are pressed by the person, recording the tab they are looking at;
+        // nothing signs in. The CLI, which agents drive, keeps the Default-profile refusal.
+        const opts: ProofStoreOptions = { root, allowDefaultProfile: true }
         if (orcaBin) opts.orcaBin = orcaBin
         return mod.createProofStore(opts)
       })

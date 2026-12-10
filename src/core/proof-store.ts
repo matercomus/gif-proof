@@ -77,6 +77,7 @@ import { parsePointerReply, pointerEvalArgs, thinPointer } from './pointer.ts'
 import { detectScreencast, locate, renderScreencast, startScreencast, stopScreencast, type MediaInfo, type ScreencastHandle } from './screencast.ts'
 import { cutRange, locateMoments, sentence, videoCaptions } from './video.ts'
 import { findChrome } from './cdp.ts'
+import { checkOrcaTab, closeOrcaTab, namedProfileDir, openOrcaTab, ProfileRefused, removeTempProfile } from './browser-profile.ts'
 import { defaultOrcaBin } from './runtime.ts'
 import { resolveProofDir } from './storage.ts'
 import {
@@ -114,7 +115,7 @@ export type RecorderStore = ProofStore & {
   /** Stops the session's screen recording, keeping the file; for a recorder that stopped by itself. Never throws. */
   stopVideo(sessionId: string): Promise<void>
   /** Smooth sessions: the recorder reports the browser it launched. */
-  smoothReady(sessionId: string, info: { port: number; pid: number }): Promise<void>
+  smoothReady(sessionId: string, info: { port: number; pid: number; profileDir?: string }): Promise<void>
   /** Smooth sessions: one visible action in the recording browser. */
   act(verb: ActVerb, args: string[]): Promise<{ verb: ActVerb; ms: number; url: string }>
 }
@@ -413,7 +414,40 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     ...opts.screencast,
   }
   const activeFile = path.join(dir, 'active.json')
+  /** The Orca tab this call records (`orcaTab.pageId`), or null for the worktree's active tab. */
+  let recordingPage: string | null = null
   const sessionDir = (id: string) => path.join(dir, id)
+
+  /** Set from the session being captured: `--allow-default-profile` was passed at start. */
+  let allowPersonal = false
+  const profileScopes = new Map<string, string>()
+
+  /**
+   * Refuses to record an Orca tab that uses the person's own profile, or whose profile cannot
+   * be checked; see browser-profile.ts. Runs before every browser capture. At `start`
+   * (`lenient`), only a tab found to be personal is refused: a session of supplied images
+   * needs no Orca, and every capture checks again.
+   */
+  async function guardOrcaTab(lenient = false): Promise<string | null | undefined> {
+    if (opts.allowDefaultProfile || allowPersonal) return recordingPage ?? undefined
+    try {
+      const r = await checkOrcaTab(run, orcaBin, root, recordingPage, profileScopes)
+      // No tab to check: null, and the caller records nothing, since a tab opened a moment
+      // later would be unchecked.
+      return r === 'none' ? null : r.page
+    } catch (err) {
+      if (err instanceof ProfileRefused) {
+        if (lenient && err.unverified) return undefined
+        throw new ProofError('invalid', err.message, err.hint)
+      }
+      throw err
+    }
+  }
+
+  /** Closes the session's own Orca tab and deletes the profile gif-proof made. Never throws. */
+  async function releaseOrcaTab(s: Session | null): Promise<void> {
+    await closeOrcaTab(run, orcaBin, root, s?.orcaTab).catch(() => {})
+  }
   const sessionFile = (id: string) => path.join(dir, id, 'session.json')
 
   async function ensureDir(): Promise<void> {
@@ -511,18 +545,20 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     }
     // The recorder closes its browser on the way out; after a hard kill it may be left over.
     const cp = s?.smooth?.chromePid
-    if (cp && cp > 0 && cp !== process.pid && isAlive(cp) && (await isSmoothChrome(cp, s!.id))) {
+    if (cp && cp > 0 && cp !== process.pid && isAlive(cp) && (await isSmoothChrome(cp, s!.smooth?.profileDir || s!.id))) {
       try {
         process.kill(cp, 'SIGKILL')
       } catch {}
     }
+    // The recorder deletes its temporary profile on the way out; after a hard kill, this does.
+    if (s?.smooth && !s.smooth.profile) await removeTempProfile(s.smooth.profileDir)
   }
 
-  /** Whether `pid` is this session's headless Chrome (its profile lives in the session folder). */
-  async function isSmoothChrome(pid: number, sessionId: string): Promise<boolean> {
+  /** Whether `pid` is this session's headless Chrome: its command line names the session's profile folder. */
+  async function isSmoothChrome(pid: number, marker: string): Promise<boolean> {
     if (process.platform !== 'linux') return true
     const cmd = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '')
-    return cmd.includes('--remote-debugging-port') && cmd.includes(sessionId)
+    return cmd.includes('--remote-debugging-port') && cmd.includes(marker)
   }
 
   /** The screen recording's handle, for `screencast.ts`. */
@@ -593,7 +629,21 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       if (!findChrome()) {
         throw new ProofError('invalid', 'Smooth recording needs Google Chrome or Chromium, and none was found', 'Install one, set ORCA_GIF_PROOF_CHROME to its path, or record the Orca tab in stills with `start --steps`.')
       }
+      if (o.orcaProfile) throw new ProofError('invalid', 'Smooth recording runs its own browser; --orca-profile records an Orca tab with --steps')
+    } else if (o.orcaProfile && o.source === 'window') {
+      throw new ProofError('invalid', '--orca-profile records its own Orca tab; --source window records the whole window')
     }
+    let profileDir: string | null = null
+    if (smooth?.profile) {
+      try {
+        profileDir = namedProfileDir(smooth.profile, { allowDefault: o.allowDefaultProfile })
+      } catch (err) {
+        if (err instanceof ProfileRefused) throw new ProofError('invalid', err.message, err.hint)
+        throw err
+      }
+    }
+    // Orca stills record the worktree's active tab unless the session opens its own.
+    if (!smooth && !o.orcaProfile && !o.allowDefaultProfile && o.source !== 'window') await guardOrcaTab(true)
     const annotations = o.annotations && parseAnnotations(o.annotations)
     if (annotations && o.video) throw new ProofError('invalid', 'Annotations require still-frame capture. Start without --video.')
     if (o.source === 'window' && annotations?.some(a => a.selector)) throw new ProofError('invalid', 'Selector annotations require a browser tab')
@@ -609,8 +659,10 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     }
     await ensureDir()
     const oldId = current?.id ?? (await activeId())
+    const old = oldId ? await readSession(oldId) : null
     await stopRecorder(oldId)
     await killVideo(oldId)
+    await releaseOrcaTab(old)
     await dropActive(oldId)
     const startedAt = now()
     const session: Session = {
@@ -619,16 +671,30 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       worktree: root,
       branch: await branch(),
       ...(o.auto && { captureMode: smooth ? 'smooth' as const : o.video ? 'video' as const : 'automatic' as const }),
-      ...(smooth && { smooth: { url: smooth.url ?? null, viewport: { ...SMOOTH_VIEWPORT }, port: null, chromePid: null } }),
+      ...(smooth && { smooth: { url: smooth.url ?? null, viewport: { ...SMOOTH_VIEWPORT }, port: null, chromePid: null, profile: smooth.profile ?? null, profileDir } }),
+      ...(o.allowDefaultProfile && { allowDefaultProfile: true }),
       ...(annotations && { annotations, annotationSource: annotatedSource }),
       frames: [],
       recorder: null,
       pointer: [],
       video: null,
     }
-    await mkdir(sessionDir(session.id))
-    await writeJsonAtomic(sessionFile(session.id), session)
-    await writeJsonAtomic(activeFile, { sessionId: session.id })
+    if (o.orcaProfile) {
+      try {
+        session.orcaTab = await openOrcaTab(run, orcaBin, root, { profile: o.orcaProfile.profile, url: o.orcaProfile.url ?? null, label: `gif-proof ${session.id}`, allowDefault: o.allowDefaultProfile })
+      } catch (err) {
+        if (err instanceof ProfileRefused) throw new ProofError('invalid', err.message, err.hint)
+        throw new ProofError('capture_failed', (err as Error).message, 'Check that Orca is running with `gif-proof doctor`.')
+      }
+    }
+    try {
+      await mkdir(sessionDir(session.id))
+      await writeJsonAtomic(sessionFile(session.id), session)
+      await writeJsonAtomic(activeFile, { sessionId: session.id })
+    } catch (err) {
+      await releaseOrcaTab(session)
+      throw err
+    }
     if (!settings) return session
     // The settings go in first (pid 0), so the recorder can read them as soon as it runs.
     session.recorder = { pid: 0, startedAt, ...settings }
@@ -637,6 +703,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     try {
       pid = spawnRecorder(session, settings)
     } catch (err) {
+      await releaseOrcaTab(session)
       await dropActive(session.id)
       throw new ProofError('invalid', `Could not start the recorder: ${(err as Error).message}`)
     }
@@ -731,11 +798,12 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     throw new ProofError('capture_failed', why, 'Check the URL loads in Chrome, or record the Orca tab in stills with `start --steps`.')
   }
 
-  async function smoothReady(sessionId: string, info: { port: number; pid: number }): Promise<void> {
+  async function smoothReady(sessionId: string, info: { port: number; pid: number; profileDir?: string }): Promise<void> {
     await updateSession(sessionId, (s) => {
       if (s.smooth) {
         s.smooth.port = info.port
         s.smooth.chromePid = info.pid
+        if (info.profileDir) s.smooth.profileDir = info.profileDir
       }
     })
   }
@@ -808,7 +876,11 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   /** Captures into `dest` from one concrete source. */
   async function captureFrom(source: Exclude<CaptureSource, 'auto'>, dest: string, file: string | undefined, acquired?: () => void): Promise<CaptureOutcome> {
-    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired }
+    // A refusal is thrown, not returned: `auto` must not fall back to the window around it.
+    // The capture targets the page that was checked, never whichever tab is active by then.
+    const page = source === 'browser' ? await guardOrcaTab() : undefined
+    if (page === null) return { ok: false, reason: 'browser_no_tab: no browser tab open in this worktree', code: 'browser_no_tab' }
+    const env: CaptureEnv = { run, root, orcaBin, ffmpegBin, pluginKey, acquired, ...(page && { page }) }
     try {
       if (source === 'browser') return await captureBrowser(env, dest)
       if (source === 'window') return await captureWindow(env, dest)
@@ -838,11 +910,13 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   /** All stills sample one acquisition clock before verification/copy/render work.
    * An annotated auto source stays on the browser even when capture fails. */
   async function captureFrame(source: CaptureSource, dest: string, file: string | undefined, annotations: Annotation[], sample: () => number, acquired: (at: number) => Promise<void>) {
-    const env = { run, root, orcaBin, ffmpegBin, pluginKey }
+    const env = { run, root, orcaBin, ffmpegBin, pluginKey, ...(recordingPage && { page: recordingPage }) }
     try {
       if (annotations.some(a => a.selector)) {
         if (source !== 'auto' && source !== 'browser') throw new ProofError('invalid', 'Selector annotations require a browser tab')
-        const at = await captureAnnotatedBrowser(env, dest, annotations, sample, acquired)
+        const page = await guardOrcaTab()
+        if (page === null) throw new ProofError('capture_failed', 'No browser tab is open in this worktree')
+        const at = await captureAnnotatedBrowser({ ...env, ...(page && { page }) }, dest, annotations, sample, acquired)
         return { source: 'browser' as const, at }
       }
       let at: number | undefined
@@ -892,6 +966,15 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   /** The worktree's current browser tab URL and title, via `orca tab current`; null on failure. */
   async function currentPage(): Promise<{ url: string; title: string } | null> {
+    if (recordingPage) {
+      const res = await run(orcaBin, ['tab', 'show', '--page', recordingPage, '--worktree', `path:${root}`, '--json'], { cwd: root, timeoutMs: 10_000 })
+      try {
+        const r = JSON.parse(res.stdout)?.result
+        const tab = r?.tab ?? r
+        if (tab && typeof tab.url === 'string') return { url: tab.url, title: typeof tab.title === 'string' ? tab.title : '' }
+      } catch {}
+      return null
+    }
     const res = await run(orcaBin, ['tab', 'current', '--worktree', `path:${root}`, '--json'], { cwd: root, timeoutMs: 10_000 })
     try {
       const tab = JSON.parse(res.stdout)?.result?.tab
@@ -1063,6 +1146,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     }
     const annotations = [...(session.annotations ?? []), ...step]
     const effectiveSource = source === 'auto' && session.annotationSource ? session.annotationSource : source
+    recordingPage = session.orcaTab?.pageId ?? null
+    allowPersonal = session.allowDefaultProfile === true
     if (session.captureMode === 'automatic' && session.annotations?.some(a => a.kind === 'redact') &&
         effectiveSource !== session.annotationSource) {
       throw new ProofError('invalid', 'Use the recording source for this redacted session so the mask stays in its coordinate space')
@@ -1107,6 +1192,8 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
       if (!id || !stored) throw new ProofError('no_session', 'No session is recording', 'Start one with `gif-proof start`.')
       const source = o.source ?? stored.recorder?.source ?? 'auto'
       if (source === 'file') throw new ProofError('invalid', 'The recorder cannot capture from a file')
+      recordingPage = stored.orcaTab?.pageId ?? null
+      allowPersonal = stored.allowDefaultProfile === true
       scratch = await captureScratch()
       const tmp = path.join(scratch, 'capture.png')
       const captureDir = scratch
@@ -1143,8 +1230,14 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
   /** Drains the page's pointer events into session.json. Silent on any failure: no data, no error. */
   async function pollPointer(sessionId: string): Promise<number> {
     try {
+      const stored = await readSession(sessionId)
+      recordingPage = stored?.orcaTab?.pageId ?? null
+      allowPersonal = stored?.allowDefaultProfile === true
+      // The pointer script runs in the page: only in a tab a capture may record.
+      const page = await guardOrcaTab()
+      if (page === null) return 0
       const sentAt = now()
-      const res = await run(orcaBin, pointerEvalArgs(root), { cwd: root, timeoutMs: 5_000 })
+      const res = await run(orcaBin, pointerEvalArgs(root, page), { cwd: root, timeoutMs: 5_000 })
       const gotAt = now()
       if (res.code !== 0) return 0
       const events = parsePointerReply(res.stdout, sentAt, gotAt)
@@ -1385,6 +1478,7 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
     const proof = await build(session, video)
     // Only a finished proof lets the raw recording go; after a failure it stays for a retry.
     if (video) await dropVideo(video)
+    await releaseOrcaTab(session)
     return proof
 
     async function build(session: Session, video: VideoRecording | null): Promise<Proof> {
@@ -1678,8 +1772,10 @@ export function createProofStore(opts: ProofStoreOptions): RecorderStore {
 
   async function cancel(): Promise<void> {
     const id = await activeId()
+    const s = id ? await readSession(id) : null
     await stopRecorder(id)
     await killVideo(id)
+    await releaseOrcaTab(s)
     await dropActive(id)
   }
 

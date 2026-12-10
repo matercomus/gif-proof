@@ -101,6 +101,15 @@ export function fakeRun(o: FakeOptions = {}): { run: Run; calls: Call[]; of: (cm
         const p = o.page?.()
         return p ? okJson({ tab: { url: p.url, title: p.title, browserPageId: 'p1' } }) : errJson('browser_no_tab')
       }
+      // The worktree's tab is in an isolated profile unless a test says otherwise (see browser-profile.test.ts).
+      if (args[0] === 'tab' && args[1] === 'list') {
+        const has = !(o.browser && 'error' in o.browser)
+        return okJson({ tabs: has ? [{ browserPageId: 'p1', profileId: 'iso-test', profileLabel: 'Test', active: true }] : [] })
+      }
+      if (args[0] === 'tab' && args[1] === 'profile' && args[2] === 'list') {
+        return okJson({ profiles: [{ id: 'default', scope: 'default', label: 'Default' }, { id: 'iso-test', scope: 'isolated', label: 'Test' }] })
+      }
+      if (args[0] === 'tab' && args[1] === 'profile' && args[2] === 'show') return okJson({ profileId: 'iso-test', profileLabel: 'Test' })
       if (args[0] === 'screenshot' && o.browserImage) {
         const file = path.join(tmpdir(), `fake-shot-${process.pid}-${Math.random().toString(16).slice(2)}.png`)
         await writeFile(file, o.browserImage())

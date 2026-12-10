@@ -275,6 +275,8 @@ test('another live process publishes pending ordinary acquisition metadata befor
           await writeFile(file, Buffer.from(${JSON.stringify(encodePng(width, height, pixels).toString('base64'))},'base64'))
           return { code:0, stdout:JSON.stringify({ok:true,result:{path:file}}), stderr:'' }
         }
+        if (cmd === 'orca' && args[0] === 'tab' && args[1] === 'list') return { code:0, stdout:JSON.stringify({ok:true,result:{tabs:[{browserPageId:'p1',profileId:'iso',active:true}]}}), stderr:'' }
+        if (cmd === 'orca' && args[0] === 'tab' && args[1] === 'profile') return { code:0, stdout:JSON.stringify({ok:true,result:{profiles:[{id:'iso',scope:'isolated',label:'Test'}]}}), stderr:'' }
         if (cmd === 'orca' && args[0] === 'tab') return { code:0, stdout:JSON.stringify({ok:true,result:{tab:{url:'http://test/B',title:'B'}}}), stderr:'' }
         if (args.includes('scale=96:54:flags=area,format=gray')) {
           process.send('pending')

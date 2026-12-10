@@ -27,6 +27,15 @@ gif-proof finish --out docs/proofs/field-note.gif
 
 Other actions are `act goto <url>`, `act hover <selector>`, `act fill <selector> <text>`, `act type <text>`, `act press Enter`, `act scroll <pixels|top|bottom|selector>` and `act wait <ms>`.
 
+## Keep the person's browser signed in
+
+Never record in, or sign anything into, the person's own browser profile. Signing a test account into a profile they use replaces their session on that site and signs them out.
+
+- The default `start --url` runs its own headless Chrome in a fresh temporary profile. The recorder deletes the profile when it stops. Never point gif-proof, Playwright or any other browser tool at `~/.config/google-chrome`, `~/.config/chromium` or another browser's own profile folder.
+- When a sign-in must survive between recordings, use `start --profile <name>`. It keeps a named profile under gif-proof's state folder (`~/.local/state/gif-proof/profiles/<name>` on Linux, or `$GIF_PROOF_STATE_DIR/profiles/<name>`). Use a different name for each test persona.
+- Orca stills record an Orca tab. Use `start --steps --orca-profile new --url <page>`. gif-proof opens that page in a fresh isolated Orca profile, records only that tab, and closes the tab and deletes the profile at `finish` or `cancel`. `--orca-profile <id>` uses an isolated profile you made with `orca tab profile create` and keeps it.
+- gif-proof refuses to record an Orca tab in Orca's Default profile or in a profile imported from a browser, because those hold the person's sign-ins. Do not work around the refusal. Pass `--allow-default-profile` only when the person explicitly asks to record their own profile.
+
 ## Annotate a step
 
 Pass one JSON object or an array to `--annotations`. Put persistent overlays on `start` and single-step overlays on `snap`. Scroll a target into view before snapping. A selector follows the element. A box uses source pixels from the top left of the viewport, 1280 × 800 in smooth mode.
@@ -52,6 +61,6 @@ Use `gif-proof start --manual`, then `gif-proof snap --file <absolute-image-path
 
 ## Optional Orca tab or window
 
-Use `start --steps --source browser` to keep changed stills from the Orca tab. Drive that tab with the Orca IDE CLI. Use its configured executable (`ORCA_CLI_COMMAND`), or `orca-ide` on Linux outside an Orca terminal. Use `--source window` when the whole Orca window belongs in the recording.
+Use `start --steps --orca-profile new --url <page>` to keep changed stills from a tab of the recording's own. Drive that tab with the Orca IDE CLI, using the `orcaTab.pageId` that `start --json` prints as `--page`. Without `--orca-profile`, `start --steps --source browser` records the worktree's active tab, which must use an isolated profile. Use its configured executable (`ORCA_CLI_COMMAND`), or `orca-ide` on Linux outside an Orca terminal. Use `--source window` when the whole Orca window belongs in the recording.
 
 Use `start --steps --manual` and `snap --file <image>` for explicit frames. To show a desktop animation on GNOME Wayland, `start --steps --video` also captures video while the tab is visible and the desktop unlocked. Video sessions do not support annotations. Run `gif-proof --help` for capture and export options.
