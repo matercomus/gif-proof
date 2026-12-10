@@ -103,7 +103,7 @@ export function fakeRun(o: FakeOptions = {}): { run: Run; calls: Call[]; of: (cm
       }
       // The worktree's tab is in an isolated profile unless a test says otherwise (see browser-profile.test.ts).
       if (args[0] === 'tab' && args[1] === 'list') {
-        const has = o.browserImage || (o.browser && 'path' in o.browser)
+        const has = !(o.browser && 'error' in o.browser)
         return okJson({ tabs: has ? [{ browserPageId: 'p1', profileId: 'iso-test', profileLabel: 'Test', active: true }] : [] })
       }
       if (args[0] === 'tab' && args[1] === 'profile' && args[2] === 'list') {

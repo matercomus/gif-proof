@@ -196,6 +196,31 @@ test('a capture targets the tab it checked, so switching to a Default tab in bet
   }
 })
 
+test('with no tab at the check, nothing of a tab opened a moment later is recorded', async () => {
+  const f = fakeOrca(undefined)
+  const t = await storeFor(f)
+  try {
+    const session = await t.store.start()
+    const run = f.run
+    // Right after each check finds no tab, a Default-profile tab opens.
+    const opening: typeof run = async (cmd, args, opts) => {
+      const r = await run(cmd, args, opts)
+      if (cmd === 'orca' && args[0] === 'tab' && args[1] === 'list') f.state.active = 'default'
+      return r
+    }
+    const t2 = createProofStore({ root: t.root, run: opening, now: () => Date.now(), ffmpegBin: 'ffmpeg', orcaBin: 'orca', gitBin: 'git' })
+    f.state.active = undefined
+    await assert.rejects(t2.snap({ source: 'browser', label: 'no tab' }), /browser_no_tab/)
+    f.state.active = undefined
+    assert.equal((await t2.snap({ label: 'falls back' })).frame.source, 'window')
+    f.state.active = undefined
+    assert.equal(await t2.pollPointer(session.id), 0)
+    assert.equal(f.of('orca').filter((c) => c.args[0] === 'screenshot' || c.args[0] === 'eval').length, 0)
+  } finally {
+    await t.cleanup()
+  }
+})
+
 test('a tab whose profile cannot be checked is not recorded', async () => {
   for (const failing of ['tab list', 'tab profile list']) {
     const f = fakeOrca('iso')

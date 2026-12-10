@@ -596,7 +596,7 @@ test('pollPointer drains through orca eval, thins, and stores; every failure is 
       { k: 'bogus', x: 1, y: 1, t: T0 },
     ])
     assert.equal(await store.pollPointer(s.id), 4)
-    assert.deepEqual(f.of('orca').at(-1)!.args, pointerEvalArgs(root))
+    assert.deepEqual(f.of('orca').at(-1)!.args, pointerEvalArgs(root, 'p1'))
     const p = (await store.active())!.pointer
     assert.deepEqual(p.map((e) => [e.kind, e.x, e.y, e.at]), [
       ['move', 1, 1, T0 - 900], ['move', 300, 200, T0 - 500], ['input', 400, 101, T0 - 400], ['click', 500, 600, T0 - 100],
